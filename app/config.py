@@ -16,6 +16,11 @@ class Settings(BaseSettings):
     line_channel_secret: str = ""
     line_channel_access_token: str = ""
     anthropic_api_key: str = ""
+    openai_api_key: str = ""
+    # Explicit LLM provider override: "anthropic" or "openai". Empty (default)
+    # means auto-detect from whichever API key is set -- see
+    # app.services.classifier.resolve_llm_provider.
+    llm_provider: str = ""
     db_path: str = "line_reaper.db"
     # Shared secret a 1:1 DM must contain verbatim to self-register as a
     # manager (see app.services.query.is_manager_registration_attempt).

@@ -26,9 +26,9 @@ logger = logging.getLogger(__name__)
 
 
 def _null_llm_call(prompt: str) -> str:
-    """No-op stand-in for --dry-run: never calls the real Anthropic API (no
-    network call, no cost, and no ANTHROPIC_API_KEY required to smoke-test
-    the CLI).
+    """No-op stand-in for --dry-run: never calls a real LLM provider (no
+    network call, no cost, and no ANTHROPIC_API_KEY/OPENAI_API_KEY required
+    to smoke-test the CLI).
     """
     return "[dry-run] summary generation skipped"
 
@@ -74,7 +74,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     conn = _open_connection(args.db_path)
     try:
         room_ids = args.rooms if args.rooms else rooms.list_active_room_ids(conn)
-        llm_call = _null_llm_call if args.dry_run else default_llm_call(settings.anthropic_api_key)
+        llm_call = (
+            _null_llm_call
+            if args.dry_run
+            else default_llm_call(
+                anthropic_api_key=settings.anthropic_api_key,
+                openai_api_key=settings.openai_api_key,
+                provider=settings.llm_provider,
+            )
+        )
 
         room_summaries = [
             {

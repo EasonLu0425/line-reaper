@@ -14,6 +14,7 @@ import json
 from datetime import datetime, timezone
 from unittest.mock import patch
 
+from app.config import get_settings
 from app.db.engine import get_connection
 from app.repositories import messages, rooms
 from jobs import run_alert_scan, run_daily_summary
@@ -59,13 +60,19 @@ class TestRunDailySummaryCLI:
         conn.close()
         assert count == 0
 
-    def test_normal_run_persists_summaries(self, tmp_path, capsys):
+    def test_normal_run_persists_summaries(self, tmp_path, capsys, monkeypatch):
+        # A normal (non-dry-run) invocation requires an LLM provider to be
+        # configured -- default_llm_call now resolves the provider eagerly
+        # (fail-fast) rather than only at first actual call.
+        monkeypatch.setenv("OPENAI_API_KEY", "fake-key")
+        get_settings.cache_clear()
         db_path = tmp_path / "test.db"
 
         exit_code = run_daily_summary.main(["--date", "2026-07-08", "--db-path", str(db_path)])
 
         assert exit_code == 0
         assert db_path.exists()
+        get_settings.cache_clear()
 
 
 class TestRunAlertScanCLI:
@@ -96,10 +103,15 @@ class TestRunAlertScanCLI:
         conn.close()
         assert count == 0
 
-    def test_normal_run_persists_action_items(self, tmp_path, capsys):
+    def test_normal_run_persists_action_items(self, tmp_path, capsys, monkeypatch):
+        # See test_normal_run_persists_summaries above: normal runs now
+        # require an LLM provider key to be configured (fail-fast).
+        monkeypatch.setenv("OPENAI_API_KEY", "fake-key")
+        get_settings.cache_clear()
         db_path = tmp_path / "test.db"
 
         exit_code = run_alert_scan.main(["--window-min", "30", "--db-path", str(db_path)])
 
         assert exit_code == 0
         assert db_path.exists()
+        get_settings.cache_clear()

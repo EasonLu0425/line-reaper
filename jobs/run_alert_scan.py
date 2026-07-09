@@ -23,9 +23,10 @@ logger = logging.getLogger(__name__)
 
 
 def _null_llm_call(prompt: str) -> str:
-    """No-op stand-in for --dry-run: never calls the real Anthropic API (no
-    network call, no cost, and no ANTHROPIC_API_KEY required to smoke-test
-    the CLI), mirroring jobs.run_daily_summary's dry-run behavior.
+    """No-op stand-in for --dry-run: never calls a real LLM provider (no
+    network call, no cost, and no ANTHROPIC_API_KEY/OPENAI_API_KEY required
+    to smoke-test the CLI), mirroring jobs.run_daily_summary's dry-run
+    behavior.
     """
     return '{"is_action_item": false, "description": null, "confidence": 0.0}'
 
@@ -60,7 +61,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     conn = _open_connection(args.db_path)
     try:
-        llm_call = _null_llm_call if args.dry_run else default_llm_call(settings.anthropic_api_key)
+        llm_call = (
+            _null_llm_call
+            if args.dry_run
+            else default_llm_call(
+                anthropic_api_key=settings.anthropic_api_key,
+                openai_api_key=settings.openai_api_key,
+                provider=settings.llm_provider,
+            )
+        )
         classifier = Classifier(llm_call=llm_call)
         notifier = build_notifier(conn, settings, dry_run=args.dry_run)
 

@@ -45,19 +45,18 @@ def _run_manager_query(
     event: DomainEvent,
     db_path: str,
     channel_access_token: str,
-    anthropic_api_key: str,
 ) -> None:
     """Background task: answer a manager's 1:1 "what needs attention" query.
 
     Scheduled via BackgroundTasks so it runs only after the webhook response
     has already been sent (keeping the endpoint itself fast). Replies with
     the raw `build_query_context()` text directly -- no LLM call -- so this
-    path works without an ANTHROPIC_API_KEY. `anthropic_api_key` is kept as
-    a parameter (unused here) so this can be switched back to an
-    LLM-polished answer (via `query.answer_manager_query`) later without
-    changing the call site. Any failure here (DB or the LINE reply push) is
-    logged and swallowed -- it must never propagate out of a background
-    task and crash the process.
+    path works without any LLM provider API key configured. If an
+    LLM-polished answer (via `query.answer_manager_query`) is wanted later,
+    reintroduce a provider-agnostic `llm_call` parameter here (built via
+    `classifier.default_llm_call`) rather than a single-provider key. Any
+    failure here (DB or the LINE reply push) is logged and swallowed -- it
+    must never propagate out of a background task and crash the process.
     """
     conn = get_connection(db_path)
     try:
@@ -110,7 +109,6 @@ async def webhook(
                         event,
                         settings.db_path,
                         settings.line_channel_access_token,
-                        settings.anthropic_api_key,
                     )
                     continue
                 ingestion.handle(conn, event)
