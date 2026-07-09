@@ -1,0 +1,101 @@
+"""CLI: scan the recent window for action items and alert the manager.
+
+Argument parsing/wiring is real; the actual scan work delegates to
+app.services.alerting.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sqlite3
+import sys
+from typing import Optional, Sequence
+
+from app.config import get_settings
+from app.db.engine import get_connection
+from app.services import alerting
+from app.services.classifier import Classifier, default_llm_call
+from app.services.notifier import build_notifier
+
+logger = logging.getLogger(__name__)
+
+
+def _null_llm_call(prompt: str) -> str:
+    """No-op stand-in for --dry-run: never calls the real Anthropic API (no
+    network call, no cost, and no ANTHROPIC_API_KEY required to smoke-test
+    the CLI), mirroring jobs.run_daily_summary's dry-run behavior.
+    """
+    return '{"is_action_item": false, "description": null, "confidence": 0.0}'
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Scan recent messages for action items and alert manager")
+    parser.add_argument("--window-min", type=int, default=60, help="Lookback window in minutes")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Read-only preview: reads the real DB but never calls the LLM or pushes to LINE",
+    )
+    parser.add_argument("--db-path", default=None, help="Override DB path")
+    return parser
+
+
+def _open_connection(db_path: Optional[str]) -> sqlite3.Connection:
+    """Always opens the real `db_path` (or the configured default).
+
+    --dry-run does *not* change which DB is opened -- it only means the
+    LLM and LINE push are skipped (see `main`) so a dry run can be used as
+    a genuine pre-flight preview against real data, not a disconnected
+    throwaway.
+    """
+    settings = get_settings()
+    return get_connection(db_path or settings.db_path)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    settings = get_settings()
+
+    conn = _open_connection(args.db_path)
+    try:
+        llm_call = _null_llm_call if args.dry_run else default_llm_call(settings.anthropic_api_key)
+        classifier = Classifier(llm_call=llm_call)
+        notifier = build_notifier(conn, settings, dry_run=args.dry_run)
+
+        result_ids = alerting.scan_and_alert(
+            conn,
+            window_min=args.window_min,
+            classifier=classifier,
+            notifier=notifier,
+            dry_run=args.dry_run,
+        )
+
+        if args.dry_run:
+            logger.info(
+                "Dry-run alert scan complete: %d candidate message(s) previewed, nothing persisted/pushed",
+                len(result_ids),
+            )
+            payload = {
+                "dry_run": True,
+                "window_min": args.window_min,
+                "notified_action_item_ids": [],
+                "preview_candidate_message_ids": result_ids,
+            }
+        else:
+            payload = {
+                "dry_run": False,
+                "window_min": args.window_min,
+                "notified_action_item_ids": result_ids,
+                "preview_candidate_message_ids": [],
+            }
+        print(json.dumps(payload))
+    finally:
+        conn.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

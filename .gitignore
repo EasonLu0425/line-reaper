@@ -1,0 +1,12 @@
+.env
+node_modules/
+dist/
+*.db
+*.sqlite
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+htmlcov/
+.idea/
