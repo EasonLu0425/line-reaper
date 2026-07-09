@@ -124,17 +124,36 @@ class TestManagerQuerySchedulesBackgroundTask:
         called_reply_token = args[0] if args else kwargs.get("reply_token")
         assert called_reply_token == "reply-token-query-1"
 
-    def test_manager_1on1_query_llm_failure_still_returns_200_and_does_not_crash(self, client):
+    def test_manager_1on1_query_build_context_failure_still_returns_200_and_does_not_crash(
+        self, client
+    ):
+        # Manager query no longer calls the LLM (see app/api/webhook.py
+        # _run_manager_query docstring) -- it replies with the raw
+        # build_query_context() text directly. The realistic failure to
+        # guard against here is that context-building itself blows up (DB
+        # error, etc.); the background task must swallow it, and no
+        # (real or mocked) LINE reply should be attempted.
         with patch(
-            "app.services.query.answer_manager_query", side_effect=RuntimeError("boom")
-        ) as mock_answer:
+            "app.services.query.build_query_context", side_effect=RuntimeError("boom")
+        ) as mock_build_context, patch.object(LineClient, "reply_text") as mock_reply_text:
             response = _post(client, MANAGER_QUERY_PAYLOAD)
 
         assert response.status_code == 200
-        # The background task must actually have attempted the query (and
-        # swallowed the failure internally) rather than the feature simply
-        # never running at all.
-        mock_answer.assert_called_once()
+        mock_build_context.assert_called_once()
+        mock_reply_text.assert_not_called()
+
+    def test_manager_1on1_query_line_reply_failure_still_returns_200_and_does_not_crash(
+        self, client
+    ):
+        # If the LINE reply push itself fails (expired reply token, LINE API
+        # error), the background task must swallow it rather than crash.
+        with patch.object(
+            LineClient, "reply_text", side_effect=Exception("LINE API unavailable")
+        ) as mock_reply_text:
+            response = _post(client, MANAGER_QUERY_PAYLOAD)
+
+        assert response.status_code == 200
+        mock_reply_text.assert_called_once()
 
 
 class TestNonManagerQueryNeverTriggersLLM:

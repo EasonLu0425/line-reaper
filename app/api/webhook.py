@@ -50,16 +50,18 @@ def _run_manager_query(
     """Background task: answer a manager's 1:1 "what needs attention" query.
 
     Scheduled via BackgroundTasks so it runs only after the webhook response
-    has already been sent (keeping the endpoint itself fast and never
-    blocking on the LLM). Any failure here (DB, LLM call, or the LINE reply
-    push) is logged and swallowed -- it must never propagate out of a
-    background task and crash the process.
+    has already been sent (keeping the endpoint itself fast). Replies with
+    the raw `build_query_context()` text directly -- no LLM call -- so this
+    path works without an ANTHROPIC_API_KEY. `anthropic_api_key` is kept as
+    a parameter (unused here) so this can be switched back to an
+    LLM-polished answer (via `query.answer_manager_query`) later without
+    changing the call site. Any failure here (DB or the LINE reply push) is
+    logged and swallowed -- it must never propagate out of a background
+    task and crash the process.
     """
     conn = get_connection(db_path)
     try:
-        context = query.build_query_context(conn)
-        llm_call = classifier.default_llm_call(anthropic_api_key)
-        answer = query.answer_manager_query(context, llm_call)
+        answer = query.build_query_context(conn)
         if event.reply_token:
             LineClient(channel_access_token).reply_text(event.reply_token, answer)
     except Exception:
