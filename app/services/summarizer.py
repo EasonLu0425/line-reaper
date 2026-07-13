@@ -59,5 +59,6 @@ def _build_prompt(room_id: str, room_messages: list[Any]) -> str:
     )
     return (
         f"Summarize the following chat conversation from room {room_id} in "
-        "concise bullet points highlighting key topics and decisions:\n\n" + lines
+        "concise bullet points highlighting key topics and decisions. "
+        "Respond in Traditional Chinese (繁體中文), not Simplified Chinese.\n\n" + lines
     )
