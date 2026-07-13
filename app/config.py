@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     # means auto-detect from whichever API key is set -- see
     # app.services.classifier.resolve_llm_provider.
     llm_provider: str = ""
+    # Explicit model override for whichever provider is resolved (e.g.
+    # "claude-opus-4-8" or "gpt-4o"). Empty (default) means use
+    # app.services.classifier.DEFAULT_ANTHROPIC_MODEL /
+    # DEFAULT_OPENAI_MODEL -- see jobs.configure for a menu-driven way to
+    # set this without risking a typo.
+    llm_model: str = ""
     db_path: str = "line_reaper.db"
     # Shared secret a 1:1 DM must contain verbatim to self-register as a
     # manager (see app.services.query.is_manager_registration_attempt).

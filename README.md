@@ -49,7 +49,17 @@ cp .env.example .env
 | `ANTHROPIC_API_KEY` | 要用 Claude 的話填這個 |
 | `OPENAI_API_KEY` | 要用 OpenAI 的話填這個（兩個LLM key填一個就好） |
 | `LLM_PROVIDER` | 留空自動偵測（兩個都填的話 anthropic 優先）；要強制指定就填 `anthropic` 或 `openai` |
+| `LLM_MODEL` | 留空用預設 model（`app/services/classifier.py` 裡的 `DEFAULT_ANTHROPIC_MODEL`/`DEFAULT_OPENAI_MODEL`）；要換別的可以手動填，但建議用下方的設定精靈選，不用自己打字怕拼錯 |
 | `MANAGER_REGISTRATION_SECRET` | 自己設一個密語，主管私訊機器人打這個字串才能註冊成主管。**留空的話主管註冊功能整個關閉**（安全預設值） |
+| `DB_PATH` | 留空預設 `line_reaper.db` |
+
+### 用互動精靈設定 `.env`（可選，取代手動編輯）
+
+```bash
+uv run python -m jobs.configure
+```
+
+會讀目前的 `.env`（沒有就當作全空），每個欄位可以按 Enter 保留原值或輸入新的；`LLM_PROVIDER`/`LLM_MODEL` 是選單式選擇，不會打錯字。最後會列出即將寫入的內容（密鑰類欄位會遮蔽顯示）再要求確認才真的寫檔。之後要改設定，隨時重跑這支即可。
 
 `DB_PATH` 沒填的話預設 `line_reaper.db`（SQLite 檔案，跑起來自動建表，不用手動 migrate）。
 

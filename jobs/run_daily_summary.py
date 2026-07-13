@@ -81,6 +81,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 anthropic_api_key=settings.anthropic_api_key,
                 openai_api_key=settings.openai_api_key,
                 provider=settings.llm_provider,
+                model=settings.llm_model or None,
             )
         )
 
