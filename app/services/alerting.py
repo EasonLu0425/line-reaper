@@ -153,6 +153,8 @@ def _build_prompt(text: str) -> str:
     return (
         "Determine whether the following chat message represents an action "
         "item that a manager needs to follow up on. Respond with JSON only: "
-        '{"is_action_item": bool, "description": str|null, "confidence": float}.\n\n'
+        '{"is_action_item": bool, "description": str|null, "confidence": float}. '
+        "If is_action_item is true, write description in Traditional Chinese "
+        "(繁體中文), matching the language of the original message.\n\n"
         f"Message: {text}"
     )
