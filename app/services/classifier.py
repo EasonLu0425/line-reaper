@@ -97,42 +97,86 @@ def default_llm_call(
     return _call
 
 
-class Classifier:
+class BatchClassifier:
+    """Classifies a whole batch of messages (e.g. one alerting-scan window's
+    worth of a room's messages) in a single `llm_call`, instead of one call
+    per message.
+
+    Replaces the old one-message-per-call `Classifier` for
+    `app.services.alerting.scan_and_alert`: that design relied on a
+    keyword-based prescreen (`is_candidate`) to decide which messages were
+    even worth an LLM call, which meant any message not matching the
+    keyword list was silently never classified at all, no matter how
+    urgent. Sending every message in the window to the LLM in one batched
+    call removes that recall gap, and -- because cost is now one call per
+    scan per room rather than one call per candidate message -- is also
+    cheaper for busy rooms.
+    """
+
     def __init__(self, llm_call: Callable[[str], str], max_retries: int = 2) -> None:
         self._llm_call = llm_call
         self._max_retries = max_retries
 
-    def classify(self, prompt: str) -> ClassifierResult:
-        """Call `llm_call(prompt)`, validate the JSON response against
-        ClassifierResult, retrying up to `max_retries` times on invalid
-        output before ultimately raising a pydantic ValidationError.
+    def classify_batch(
+        self, prompt: str, expected_message_ids: set[int]
+    ) -> dict[int, ClassifierResult]:
+        """Call `llm_call(prompt)`, parse the response as a JSON array, and
+        validate each entry against ClassifierResult, keyed by its
+        `message_id` field (see `app.services.alerting._build_batch_prompt`
+        for the prompt/response contract).
+
+        Retries up to `max_retries` times if the response is malformed OR
+        does not cover exactly `expected_message_ids` -- missing or extra
+        ids both count as invalid, since every input message must get
+        exactly one verdict back. Raises the last error once retries are
+        exhausted.
         """
-        last_error: ValidationError
+        last_error: Exception = ValueError("classify_batch: max_retries must be >= 1")
         attempts = max(1, self._max_retries)
 
         for _ in range(attempts):
             raw_response = self._llm_call(prompt)
             try:
-                data = json.loads(raw_response)
-                return ClassifierResult.model_validate(data)
-            except (json.JSONDecodeError, ValidationError) as exc:
-                last_error = exc if isinstance(exc, ValidationError) else _as_validation_error(exc)
+                data = json.loads(_strip_json_code_fence(raw_response))
+                if not isinstance(data, list):
+                    raise ValueError(f"batch response is not a JSON array: {raw_response!r}")
+
+                results: dict[int, ClassifierResult] = {}
+                for entry in data:
+                    message_id = int(entry["message_id"])
+                    results[message_id] = ClassifierResult.model_validate(entry)
+
+                if set(results.keys()) != expected_message_ids:
+                    raise ValueError(
+                        f"batch response covered message_ids {sorted(results.keys())}, "
+                        f"expected exactly {sorted(expected_message_ids)}"
+                    )
+                return results
+            except (json.JSONDecodeError, ValidationError, ValueError, KeyError, TypeError) as exc:
+                last_error = exc
                 continue
 
         logger.error(
-            "Classifier exhausted %d retries without a valid response; raising %s",
+            "BatchClassifier exhausted %d retries without a valid response; raising %s",
             attempts,
             type(last_error).__name__,
         )
         raise last_error
 
 
-def _as_validation_error(exc: json.JSONDecodeError) -> ValidationError:
-    """Wrap a JSON decode failure as a pydantic ValidationError so callers
-    only ever need to catch one exception type when retries are exhausted.
+def _strip_json_code_fence(text: str) -> str:
+    """Strip a ```json ... ``` (or bare ``` ... ```) markdown code fence that
+    some LLMs wrap JSON responses in even when explicitly asked for "JSON
+    only" (observed from gpt-4o-mini in practice). Returns `text` unchanged
+    if it isn't fenced.
     """
-    try:
-        ClassifierResult.model_validate({})
-    except ValidationError as validation_error:
-        return validation_error
-    raise exc  # pragma: no cover - unreachable, ClassifierResult always requires fields
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return text
+
+    stripped = stripped[3:]
+    if stripped[:4].lower() == "json":
+        stripped = stripped[4:]
+    if stripped.endswith("```"):
+        stripped = stripped[:-3]
+    return stripped.strip()

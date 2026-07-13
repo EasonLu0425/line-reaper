@@ -39,15 +39,15 @@ def conn(tmp_path):
 class TestScanAndAlertWithoutManager:
     def test_action_item_stays_open_and_logs_error_when_no_manager_registered(self, conn, caplog):
         now_ms = int(time.time() * 1000)
-        messages.insert_message(
+        message_id = messages.insert_message(
             conn, room_id="G1", user_id="U1", user_name="Alice",
             ts=now_ms, type_="text", text="這個要怎麼處理?", raw_json="{}",
         )
 
         mock_classifier = MagicMock()
-        mock_classifier.classify.return_value = ClassifierResult(
-            is_action_item=True, description="please follow up", confidence=0.9
-        )
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=True, description="please follow up", confidence=0.9)
+        }
 
         with caplog.at_level(logging.ERROR):
             notifier = build_notifier(conn, _FakeSettings(), dry_run=False)
@@ -71,15 +71,15 @@ class TestScanAndAlertWithoutManager:
         successfully notified on a later scan once a manager exists.
         """
         now_ms = int(time.time() * 1000)
-        messages.insert_message(
+        message_id = messages.insert_message(
             conn, room_id="G1", user_id="U1", user_name="Alice",
             ts=now_ms, type_="text", text="這個要怎麼處理?", raw_json="{}",
         )
 
         mock_classifier = MagicMock()
-        mock_classifier.classify.return_value = ClassifierResult(
-            is_action_item=True, description="please follow up", confidence=0.9
-        )
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=True, description="please follow up", confidence=0.9)
+        }
 
         no_manager_notifier = build_notifier(conn, _FakeSettings(), dry_run=False)
         first_pass_ids = alerting.scan_and_alert(

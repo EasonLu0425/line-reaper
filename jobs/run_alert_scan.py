@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sqlite3
 import sys
 from typing import Optional, Sequence
@@ -16,10 +17,12 @@ from typing import Optional, Sequence
 from app.config import get_settings
 from app.db.engine import get_connection
 from app.services import alerting
-from app.services.classifier import Classifier, default_llm_call
+from app.services.classifier import BatchClassifier, default_llm_call
 from app.services.notifier import build_notifier
 
 logger = logging.getLogger(__name__)
+
+_BATCH_PROMPT_MESSAGE_ID_RE = re.compile(r"\[message_id=(\d+)\]")
 
 
 def _null_llm_call(prompt: str) -> str:
@@ -27,8 +30,20 @@ def _null_llm_call(prompt: str) -> str:
     network call, no cost, and no ANTHROPIC_API_KEY/OPENAI_API_KEY required
     to smoke-test the CLI), mirroring jobs.run_daily_summary's dry-run
     behavior.
+
+    Parses the `message_id`s tagged into the prompt by
+    `app.services.alerting._build_batch_prompt` and echoes back an
+    all-"not an action item" verdict for exactly those ids, so
+    `BatchClassifier.classify_batch`'s message_id-coverage check still
+    passes during a dry run.
     """
-    return '{"is_action_item": false, "description": null, "confidence": 0.0}'
+    message_ids = [int(m) for m in _BATCH_PROMPT_MESSAGE_ID_RE.findall(prompt)]
+    return json.dumps(
+        [
+            {"message_id": message_id, "is_action_item": False, "description": None, "confidence": 0.0}
+            for message_id in message_ids
+        ]
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -70,7 +85,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 provider=settings.llm_provider,
             )
         )
-        classifier = Classifier(llm_call=llm_call)
+        classifier = BatchClassifier(llm_call=llm_call)
         notifier = build_notifier(conn, settings, dry_run=args.dry_run)
 
         result_ids = alerting.scan_and_alert(

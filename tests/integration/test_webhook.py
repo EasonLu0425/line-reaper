@@ -77,14 +77,14 @@ class TestWebhookEndpoint:
         body = json.dumps(SAMPLE_PAYLOAD).encode("utf-8")
         signature = _sign(body, "test-secret")
 
-        with patch("app.services.classifier.Classifier.classify") as mock_classify:
+        with patch("app.services.classifier.BatchClassifier.classify_batch") as mock_classify_batch:
             client.post(
                 "/webhook",
                 content=body,
                 headers={"X-Line-Signature": signature, "Content-Type": "application/json"},
             )
 
-            mock_classify.assert_not_called()
+            mock_classify_batch.assert_not_called()
 
     def test_responds_within_one_second(self, client):
         body = json.dumps(SAMPLE_PAYLOAD).encode("utf-8")

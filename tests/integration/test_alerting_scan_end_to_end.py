@@ -2,11 +2,11 @@
 SQLite DB (rather than a MagicMock connection).
 
 Added to close a coverage gap: tests/unit/test_alerting.py only exercises
-the candidate-gating behavior with a MagicMock conn (so classifier/notifier
-side effects are never actually persisted). These tests cover the full
-happy path: candidate -> classify positive -> action_item created ->
-transitioned to notified -> notifier invoked -- plus the negative
-classification and duplicate-message no-op branches.
+scan_and_alert's room-grouping/batching behavior with a MagicMock conn (so
+classifier/notifier side effects are never actually persisted). These tests
+cover the full happy path: message -> batch-classify positive ->
+action_item created -> transitioned to notified -> notifier invoked -- plus
+the negative classification and duplicate-message no-op branches.
 """
 
 import time
@@ -30,7 +30,7 @@ def conn(tmp_path):
     connection.close()
 
 
-def _insert_candidate_message(conn, ts: int, text: str = "這個要怎麼處理?") -> int:
+def _insert_message(conn, ts: int, text: str = "這個要怎麼處理") -> int:
     return messages.insert_message(
         conn, room_id="G1", user_id="U1", user_name="Alice",
         ts=ts, type_="text", text=text, raw_json="{}",
@@ -40,12 +40,12 @@ def _insert_candidate_message(conn, ts: int, text: str = "這個要怎麼處理?
 class TestScanAndAlertEndToEnd:
     def test_positive_classification_creates_notifies_and_transitions_action_item(self, conn):
         now_ms = int(time.time() * 1000)
-        _insert_candidate_message(conn, ts=now_ms)
+        message_id = _insert_message(conn, ts=now_ms)
 
         mock_classifier = MagicMock()
-        mock_classifier.classify.return_value = ClassifierResult(
-            is_action_item=True, description="please follow up", confidence=0.95
-        )
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=True, description="please follow up", confidence=0.95)
+        }
         mock_notifier = MagicMock()
 
         notified_ids = alerting.scan_and_alert(
@@ -61,12 +61,12 @@ class TestScanAndAlertEndToEnd:
 
     def test_negative_classification_creates_no_action_item(self, conn):
         now_ms = int(time.time() * 1000)
-        _insert_candidate_message(conn, ts=now_ms)
+        message_id = _insert_message(conn, ts=now_ms)
 
         mock_classifier = MagicMock()
-        mock_classifier.classify.return_value = ClassifierResult(
-            is_action_item=False, description=None, confidence=0.1
-        )
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=False, description=None, confidence=0.1)
+        }
         mock_notifier = MagicMock()
 
         notified_ids = alerting.scan_and_alert(
@@ -86,15 +86,15 @@ class TestScanAndAlertEndToEnd:
         for the same message (uq_action_items_msg).
         """
         now_ms = int(time.time() * 1000)
-        message_id = _insert_candidate_message(conn, ts=now_ms)
+        message_id = _insert_message(conn, ts=now_ms)
         existing_id = action_items.create_action_item(
             conn, message_id=message_id, room_id="G1", description="existing", detected_at=now_ms
         )
 
         mock_classifier = MagicMock()
-        mock_classifier.classify.return_value = ClassifierResult(
-            is_action_item=True, description="duplicate attempt", confidence=0.9
-        )
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=True, description="duplicate attempt", confidence=0.9)
+        }
         mock_notifier = MagicMock()
 
         notified_ids = alerting.scan_and_alert(
@@ -112,13 +112,16 @@ class TestScanAndAlertEndToEnd:
 
     def test_already_notified_action_item_is_not_re_notified(self, conn):
         now_ms = int(time.time() * 1000)
-        message_id = _insert_candidate_message(conn, ts=now_ms)
+        message_id = _insert_message(conn, ts=now_ms)
         existing_id = action_items.create_action_item(
             conn, message_id=message_id, room_id="G1", description="existing", detected_at=now_ms
         )
         action_items.transition(conn, existing_id, from_status="open", to_status="notified")
 
         mock_classifier = MagicMock()
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=True, description="existing", confidence=0.9)
+        }
         mock_notifier = MagicMock()
 
         notified_ids = alerting.scan_and_alert(
@@ -130,12 +133,12 @@ class TestScanAndAlertEndToEnd:
 
     def test_notifier_failure_leaves_action_item_open_for_retry(self, conn):
         now_ms = int(time.time() * 1000)
-        _insert_candidate_message(conn, ts=now_ms)
+        message_id = _insert_message(conn, ts=now_ms)
 
         mock_classifier = MagicMock()
-        mock_classifier.classify.return_value = ClassifierResult(
-            is_action_item=True, description="please follow up", confidence=0.95
-        )
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=True, description="please follow up", confidence=0.95)
+        }
         failing_notifier = MagicMock()
         failing_notifier.notify.side_effect = RuntimeError("LINE push failed")
 
@@ -161,17 +164,17 @@ class TestScanAndAlertEndToEnd:
         item = action_items.get(conn, retried_ids[0])
         assert item["status"] == "notified"
 
-    def test_dry_run_previews_candidate_message_ids_without_mutating_or_notifying(self, conn):
+    def test_dry_run_previews_positive_message_ids_without_mutating_or_notifying(self, conn):
         """Per QA review (HIGH): dry-run scans real data but must never
         create/transition action_items nor call the notifier.
         """
         now_ms = int(time.time() * 1000)
-        message_id = _insert_candidate_message(conn, ts=now_ms)
+        message_id = _insert_message(conn, ts=now_ms)
 
         mock_classifier = MagicMock()
-        mock_classifier.classify.return_value = ClassifierResult(
-            is_action_item=True, description="would follow up", confidence=0.9
-        )
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=True, description="would follow up", confidence=0.9)
+        }
         mock_notifier = MagicMock()
 
         preview_ids = alerting.scan_and_alert(
@@ -186,12 +189,15 @@ class TestScanAndAlertEndToEnd:
 
     def test_dry_run_does_not_retry_pre_existing_open_items(self, conn):
         now_ms = int(time.time() * 1000)
-        message_id = _insert_candidate_message(conn, ts=now_ms)
+        message_id = _insert_message(conn, ts=now_ms)
         action_items.create_action_item(
             conn, message_id=message_id, room_id="G1", description="existing", detected_at=now_ms
         )
 
         mock_classifier = MagicMock()
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=False, description=None, confidence=0.1)
+        }
         mock_notifier = MagicMock()
 
         preview_ids = alerting.scan_and_alert(

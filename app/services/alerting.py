@@ -1,4 +1,15 @@
-"""Alerting service: rule-based prescreen + LLM classification + action_items state machine."""
+"""Alerting service: batch LLM classification + action_items state machine.
+
+Previously used a keyword-based prescreen (question marks / @mentions /
+urgent keywords) to decide which messages were even worth an LLM call. That
+was dropped: any message not matching the keyword list was silently never
+classified at all, no matter how urgent, and real messages (e.g. "倉儲系統的
+出貨單好像怪怪的，列印出來品項數量都是0" -- no question mark, no @mention, no
+exact "急件" match) fell through invisibly. Every message in the scan window
+is now classified via `app.services.classifier.BatchClassifier`, one LLM
+call per room per scan (not per message), so cost stays bounded by active
+room count rather than message volume while fixing the recall gap.
+"""
 
 from __future__ import annotations
 
@@ -10,33 +21,6 @@ from typing import Any
 from app.repositories import action_items, messages
 
 logger = logging.getLogger(__name__)
-
-_URGENT_KEYWORDS = ("急件", "緊急", "asap", "urgent")
-_MANAGER_MENTIONS = ("@主管", "@manager", "@boss")
-_QUESTION_MARKS = ("?", "？")  # ASCII "?" and full-width "？"
-
-
-def is_candidate(text: str) -> bool:
-    """Cheap rule-based prescreen: question marks, @mentions of the manager,
-    or urgent keywords mark a message as an alerting candidate.
-
-    Only candidates should ever reach the (expensive) LLM classifier.
-    """
-    if not text:
-        return False
-
-    if any(mark in text for mark in _QUESTION_MARKS):
-        return True
-
-    lowered = text.lower()
-
-    if any(mention in lowered for mention in _MANAGER_MENTIONS):
-        return True
-
-    if any(keyword in lowered for keyword in _URGENT_KEYWORDS):
-        return True
-
-    return False
 
 
 def _notify_and_transition(conn: sqlite3.Connection, action_item_id: int, notifier: Any) -> bool:
@@ -80,9 +64,11 @@ def scan_and_alert(
     notifier: Any,
     dry_run: bool = False,
 ) -> list[int]:
-    """Scan the recent window, run non-candidates through no LLM call, and
-    for candidates call `classifier.classify` then advance the action_items
-    state machine + `notifier` on a positive result.
+    """Scan the recent window, group its messages by room, and for each room
+    with at least one message call `classifier.classify_batch` once (see
+    `app.services.classifier.BatchClassifier`) to judge every message in
+    that room's batch, then advance the action_items state machine +
+    `notifier` for each positive result.
 
     Also retries any pre-existing "open" action items first (created on a
     previous run whose LINE push failed), so a transient notifier failure
@@ -92,9 +78,9 @@ def scan_and_alert(
     real production database (opened normally, not an isolated throwaway),
     so no mutation may happen: the stale-"open"-item retry pass and
     action_item creation/transition/notification are all skipped. Message
-    ids that pass the rule-based prescreen *and* a positive classification
-    are still returned (as a preview of what would be alerted on), but
-    `notifier.notify` is never invoked and nothing is written to the DB.
+    ids with a positive classification are still returned (as a preview of
+    what would be alerted on), but `notifier.notify` is never invoked and
+    nothing is written to the DB.
     """
     result_ids: list[int] = []
 
@@ -106,55 +92,85 @@ def scan_and_alert(
     now_ms = int(time.time() * 1000)
     start = now_ms - window_min * 60 * 1000
 
-    recent_messages = messages.find_by_room_in_window(conn, None, start, now_ms)
+    recent_messages = [
+        row for row in messages.find_by_room_in_window(conn, None, start, now_ms) if row["text"]
+    ]
 
+    rows_by_room: dict[str, list[sqlite3.Row]] = {}
     for row in recent_messages:
-        text = row["text"]
-        if not is_candidate(text):
-            continue
+        rows_by_room.setdefault(row["room_id"], []).append(row)
 
-        result = classifier.classify(_build_prompt(text))
-        if not result.is_action_item:
-            continue
-
-        if dry_run:
-            # Preview only: report the message id, but never persist or push.
-            result_ids.append(row["id"])
-            continue
-
+    for room_id, room_rows in rows_by_room.items():
+        expected_ids = {row["id"] for row in room_rows}
         try:
-            action_item_id = action_items.create_action_item(
-                conn,
-                message_id=row["id"],
-                room_id=row["room_id"],
-                description=result.description or text,
-                detected_at=row["ts"],
-            )
+            results = classifier.classify_batch(_build_batch_prompt(room_rows), expected_ids)
         except Exception:
-            # A single malformed message/persistence hiccup must not abort
-            # the whole scan -- log and move on to the next candidate.
+            # A malformed/unparseable batch response must not abort the
+            # whole scan -- log and skip this room; its messages will be
+            # re-classified on the next scan (still within the window).
             logger.exception(
-                "Failed to create action item for message_id=%s", row["id"]
+                "Failed to batch-classify room_id=%s (%d message(s)); skipping this room this scan",
+                room_id,
+                len(room_rows),
             )
             continue
 
-        if action_item_id is None:
-            # Already has an action item (uniqueness constraint) -- the
-            # "open" retry pass above already handles it if still pending.
-            continue
+        for row in room_rows:
+            result = results.get(row["id"])
+            if result is None or not result.is_action_item:
+                continue
 
-        if _notify_and_transition(conn, action_item_id, notifier):
-            result_ids.append(action_item_id)
+            if dry_run:
+                # Preview only: report the message id, but never persist or push.
+                result_ids.append(row["id"])
+                continue
+
+            try:
+                action_item_id = action_items.create_action_item(
+                    conn,
+                    message_id=row["id"],
+                    room_id=row["room_id"],
+                    description=result.description or row["text"],
+                    detected_at=row["ts"],
+                )
+            except Exception:
+                # A single malformed message/persistence hiccup must not abort
+                # the whole scan -- log and move on to the next message.
+                logger.exception(
+                    "Failed to create action item for message_id=%s", row["id"]
+                )
+                continue
+
+            if action_item_id is None:
+                # Already has an action item (uniqueness constraint) -- the
+                # "open" retry pass above already handles it if still pending.
+                continue
+
+            if _notify_and_transition(conn, action_item_id, notifier):
+                result_ids.append(action_item_id)
 
     return result_ids
 
 
-def _build_prompt(text: str) -> str:
+def _build_batch_prompt(rows: list[sqlite3.Row]) -> str:
+    """Build the batch-classification prompt for one room's worth of
+    messages, each tagged with its `messages.id` (the `message_id` a caller
+    must pass through to `action_items.create_action_item` -- see
+    `app.repositories.action_items` -- so the response is keyed by that same
+    column, not an invented identifier).
+    """
+    lines = "\n".join(f"[message_id={row['id']}] {row['text']}" for row in rows)
     return (
-        "Determine whether the following chat message represents an action "
-        "item that a manager needs to follow up on. Respond with JSON only: "
-        '{"is_action_item": bool, "description": str|null, "confidence": float}. '
-        "If is_action_item is true, write description in Traditional Chinese "
-        "(繁體中文), matching the language of the original message.\n\n"
-        f"Message: {text}"
+        "Below are recent chat messages from a company group chat, each "
+        "prefixed with its message_id. For EACH message, determine whether "
+        "it represents an action item a manager needs to follow up on "
+        "(e.g. a system malfunction, an unresolved problem, an explicit "
+        "request for the manager's attention) -- not routine chit-chat or "
+        "small talk. Respond with a JSON array only, exactly one object "
+        "per input message_id (do not omit or invent ids), in this exact "
+        'shape: [{"message_id": int, "is_action_item": bool, '
+        '"description": str|null, "confidence": float}]. If is_action_item '
+        "is true, write description in Traditional Chinese (繁體中文), not "
+        "Simplified Chinese, matching the language of the original "
+        "message.\n\n" + lines
     )

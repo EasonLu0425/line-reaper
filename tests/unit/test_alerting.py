@@ -1,28 +1,39 @@
-"""Unit tests for app.services.alerting (RED phase -- expected to FAIL)."""
+"""Unit tests for app.services.alerting."""
 
 from unittest.mock import MagicMock, patch
 
+from app.models.domain import ClassifierResult
 from app.services import alerting
 
 
-class TestIsCandidate:
-    def test_question_mark_is_candidate(self):
-        assert alerting.is_candidate("這個要怎麼處理?") is True
-
-    def test_mention_manager_is_candidate(self):
-        assert alerting.is_candidate("@主管 請確認一下") is True
-
-    def test_urgent_keyword_is_candidate(self):
-        assert alerting.is_candidate("這件事很急件，請盡快處理") is True
-
-    def test_casual_chat_is_not_candidate(self):
-        assert alerting.is_candidate("今天天氣真好") is False
-
-
 class TestScanAndAlert:
-    def test_non_candidate_message_never_calls_classifier(self):
+    def test_message_without_text_never_reaches_classifier(self):
+        """Non-text events (e.g. stickers/images) have text=None -- there is
+        nothing to classify, so they must be filtered out before the batch
+        call, the same way the old keyword prescreen did for empty text.
+        """
         conn = MagicMock()
         mock_classifier = MagicMock()
+        mock_notifier = MagicMock()
+
+        with patch(
+            "app.services.alerting.messages.find_by_room_in_window",
+            return_value=[{"id": 1, "room_id": "G1", "text": None, "ts": 1000}],
+        ):
+            alerting.scan_and_alert(conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier)
+
+        mock_classifier.classify_batch.assert_not_called()
+
+    def test_casual_chat_still_reaches_classifier(self):
+        """Unlike the old keyword-prescreen design, a message with no
+        question mark / @mention / urgent keyword still gets classified --
+        there is no rule-based gate anymore, only the LLM's own judgment.
+        """
+        conn = MagicMock()
+        mock_classifier = MagicMock()
+        mock_classifier.classify_batch.return_value = {
+            1: ClassifierResult(is_action_item=False, description=None, confidence=0.1)
+        }
         mock_notifier = MagicMock()
 
         with patch(
@@ -31,17 +42,29 @@ class TestScanAndAlert:
         ):
             alerting.scan_and_alert(conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier)
 
-        mock_classifier.classify.assert_not_called()
+        mock_classifier.classify_batch.assert_called_once()
+        prompt_arg, expected_ids_arg = mock_classifier.classify_batch.call_args[0]
+        assert "今天天氣真好" in prompt_arg
+        assert expected_ids_arg == {1}
 
-    def test_candidate_message_triggers_classifier(self):
+    def test_messages_from_different_rooms_are_classified_in_separate_batches(self):
         conn = MagicMock()
         mock_classifier = MagicMock()
+        mock_classifier.classify_batch.return_value = {}
         mock_notifier = MagicMock()
 
         with patch(
             "app.services.alerting.messages.find_by_room_in_window",
-            return_value=[{"id": 1, "room_id": "G1", "text": "這個要怎麼處理?", "ts": 1000}],
+            return_value=[
+                {"id": 1, "room_id": "G1", "text": "hello from G1", "ts": 1000},
+                {"id": 2, "room_id": "G2", "text": "hello from G2", "ts": 1000},
+            ],
         ):
             alerting.scan_and_alert(conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier)
 
-        mock_classifier.classify.assert_called()
+        assert mock_classifier.classify_batch.call_count == 2
+        called_expected_ids = {
+            call.args[1] and frozenset(call.args[1])
+            for call in mock_classifier.classify_batch.call_args_list
+        }
+        assert called_expected_ids == {frozenset({1}), frozenset({2})}
