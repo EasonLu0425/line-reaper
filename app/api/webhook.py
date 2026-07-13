@@ -111,7 +111,7 @@ async def webhook(
                         settings.line_channel_access_token,
                     )
                     continue
-                ingestion.handle(conn, event)
+                ingestion.handle(conn, event, settings.line_channel_access_token)
             except Exception:
                 # Isolate failures per-event: one bad event must not fail
                 # the rest of the batch (and must not turn into a 500 that

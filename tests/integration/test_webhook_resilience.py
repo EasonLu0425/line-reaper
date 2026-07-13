@@ -95,11 +95,11 @@ class TestWebhookPerEventIsolation:
         real_handle = __import__("app.services.ingestion", fromlist=["handle"]).handle
         call_count = {"n": 0}
 
-        def flaky_handle(conn, event):
+        def flaky_handle(conn, event, channel_access_token=""):
             call_count["n"] += 1
             if call_count["n"] == 1:
                 raise RuntimeError("simulated ingestion failure")
-            return real_handle(conn, event)
+            return real_handle(conn, event, channel_access_token)
 
         with patch("app.api.webhook.ingestion.handle", side_effect=flaky_handle):
             response = client.post(
