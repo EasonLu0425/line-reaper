@@ -51,6 +51,47 @@ def insert_message(
     return int(cursor.lastrowid)
 
 
+def find_unclassified(conn: sqlite3.Connection, room_id: Optional[str] = None) -> list[sqlite3.Row]:
+    """Return messages not yet processed by an alerting-scan batch
+    classification (`classified_at IS NULL`), ordered by ts ascending
+    (oldest first).
+
+    Used by app.services.alerting.scan_and_alert instead of a fixed time
+    window: a window has to be tuned to match the cron interval exactly (too
+    wide re-classifies the same messages repeatedly, too narrow silently
+    skips messages if a scan runs late); querying by "not yet classified"
+    is correct regardless of timing. Oldest-first ordering lets a caller cap
+    each room's per-scan batch to the oldest N so a long backlog (e.g. after
+    an extended outage) drains gradually across scans instead of flooding a
+    single LLM call -- see `mark_classified` below.
+    """
+    if room_id is None:
+        cursor = conn.execute(
+            "SELECT * FROM messages WHERE classified_at IS NULL ORDER BY ts ASC"
+        )
+    else:
+        cursor = conn.execute(
+            "SELECT * FROM messages WHERE room_id = :room_id AND classified_at IS NULL ORDER BY ts ASC",
+            {"room_id": room_id},
+        )
+    return cursor.fetchall()
+
+
+def mark_classified(conn: sqlite3.Connection, message_ids: list[int], classified_at: int) -> None:
+    """Mark `message_ids` as classified as of `classified_at` (epoch ms) so
+    a later `find_unclassified` call no longer returns them. No-ops on an
+    empty list.
+    """
+    if not message_ids:
+        return
+    placeholders = ",".join("?" for _ in message_ids)
+    conn.execute(
+        f"UPDATE messages SET classified_at = ? WHERE id IN ({placeholders})",
+        [classified_at, *message_ids],
+    )
+    conn.commit()
+
+
 def find_by_room_in_window(
     conn: sqlite3.Connection, room_id: Optional[str], start: int, end: int
 ) -> list[sqlite3.Row]:

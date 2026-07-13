@@ -47,8 +47,14 @@ def _null_llm_call(prompt: str) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Scan recent messages for action items and alert manager")
-    parser.add_argument("--window-min", type=int, default=60, help="Lookback window in minutes")
+    parser = argparse.ArgumentParser(description="Scan not-yet-classified messages for action items and alert manager")
+    parser.add_argument(
+        "--max-batch-size",
+        type=int,
+        default=alerting.DEFAULT_MAX_MESSAGES_PER_ROOM_PER_SCAN,
+        help="Cap on unclassified messages processed per room per scan (oldest first); "
+        "protects against one huge LLM call after a long outage",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -90,10 +96,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         result_ids = alerting.scan_and_alert(
             conn,
-            window_min=args.window_min,
             classifier=classifier,
             notifier=notifier,
             dry_run=args.dry_run,
+            max_messages_per_room=args.max_batch_size,
         )
 
         if args.dry_run:
@@ -103,14 +109,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             payload = {
                 "dry_run": True,
-                "window_min": args.window_min,
+                "max_batch_size": args.max_batch_size,
                 "notified_action_item_ids": [],
                 "preview_candidate_message_ids": result_ids,
             }
         else:
             payload = {
                 "dry_run": False,
-                "window_min": args.window_min,
+                "max_batch_size": args.max_batch_size,
                 "notified_action_item_ids": result_ids,
                 "preview_candidate_message_ids": [],
             }

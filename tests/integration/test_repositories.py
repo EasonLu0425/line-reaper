@@ -89,3 +89,44 @@ class TestMessagesRepository:
         texts = [row["text"] for row in result]
         assert "at_start" in texts
         assert "at_end" in texts
+
+    def test_find_unclassified_excludes_marked_messages(self, conn):
+        rooms.upsert_room(conn, room_id="G1", name="Team A", room_type="group", added_at=1000)
+        id1 = messages.insert_message(
+            conn, room_id="G1", user_id="U1", user_name="Alice", ts=1000, type_="text", text="msg1", raw_json="{}"
+        )
+        id2 = messages.insert_message(
+            conn, room_id="G1", user_id="U1", user_name="Alice", ts=2000, type_="text", text="msg2", raw_json="{}"
+        )
+
+        result = messages.find_unclassified(conn)
+        assert [row["id"] for row in result] == [id1, id2]
+
+        messages.mark_classified(conn, [id1], classified_at=5000)
+
+        result = messages.find_unclassified(conn)
+        assert [row["id"] for row in result] == [id2]
+
+    def test_find_unclassified_scoped_to_room_when_given(self, conn):
+        rooms.upsert_room(conn, room_id="G1", name="Team A", room_type="group", added_at=1000)
+        rooms.upsert_room(conn, room_id="G2", name="Team B", room_type="group", added_at=1000)
+        messages.insert_message(
+            conn, room_id="G1", user_id="U1", user_name="Alice", ts=1000, type_="text", text="g1msg", raw_json="{}"
+        )
+        messages.insert_message(
+            conn, room_id="G2", user_id="U2", user_name="Bob", ts=1000, type_="text", text="g2msg", raw_json="{}"
+        )
+
+        result = messages.find_unclassified(conn, room_id="G1")
+
+        assert [row["text"] for row in result] == ["g1msg"]
+
+    def test_mark_classified_noop_on_empty_list(self, conn):
+        rooms.upsert_room(conn, room_id="G1", name="Team A", room_type="group", added_at=1000)
+        messages.insert_message(
+            conn, room_id="G1", user_id="U1", user_name="Alice", ts=1000, type_="text", text="msg1", raw_json="{}"
+        )
+
+        messages.mark_classified(conn, [], classified_at=5000)
+
+        assert len(messages.find_unclassified(conn)) == 1

@@ -9,7 +9,7 @@ LINE群組訊息 → /webhook (FastAPI, <1s回應, 不call LLM)
              → 寫入 SQLite (rooms/messages)
 
 cron定期執行:
-  jobs/run_alert_scan.py    掃描視窗內訊息 → 規則prescreen → LLM分類 → 推播待辦提醒
+  jobs/run_alert_scan.py    抓還沒分類過的訊息 → 按房間batch丟LLM分類 → 推播待辦提醒
   jobs/run_daily_summary.py 產生每個房間的每日摘要 → 推播
 
 主管私訊機器人任意文字 → 即時回覆目前開放中的待辦事項 + 最新摘要 (不call LLM)
@@ -116,14 +116,16 @@ LINE Official Account Manager（[manager.line.biz](https://manager.line.biz)）�
 用 crontab（`crontab -e`）或任何排程器排：
 
 ```cron
-*/10 * * * *  cd /path/to/line-reaper && uv run python -m jobs.run_alert_scan --window-min 10 >> /var/log/line-reaper-alert.log 2>&1
+*/10 * * * *  cd /path/to/line-reaper && uv run python -m jobs.run_alert_scan >> /var/log/line-reaper-alert.log 2>&1
 0 20 * * *    cd /path/to/line-reaper && uv run python -m jobs.run_daily_summary --date $(date +\%Y-\%m-\%d) >> /var/log/line-reaper-summary.log 2>&1
 ```
 
-兩支都支援 `--dry-run`：只讀資料庫、不呼叫LLM、不推播，可以先手動跑一次確認邏輯正常再排程：
+`run_alert_scan` 抓的是「還沒被分類過」的訊息（`messages.classified_at IS NULL`），不是固定時間窗，所以排多勤都不會漏訊息也不會重複分類同一則。每個房間每次 scan 預設最多處理 200 則未分類訊息（`--max-batch-size` 可調），避免斷線很久之後恢復時，一次把整批積壓訊息塞進同一個LLM call。
+
+兩支都支援 `--dry-run`：只讀資料庫、不呼叫LLM、不推播、也不會標記訊息為已分類，可以先手動跑一次確認邏輯正常再排程：
 
 ```bash
-uv run python -m jobs.run_alert_scan --window-min 60 --dry-run
+uv run python -m jobs.run_alert_scan --dry-run
 uv run python -m jobs.run_daily_summary --date 2026-07-13 --dry-run
 ```
 

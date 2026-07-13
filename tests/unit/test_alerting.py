@@ -17,10 +17,10 @@ class TestScanAndAlert:
         mock_notifier = MagicMock()
 
         with patch(
-            "app.services.alerting.messages.find_by_room_in_window",
+            "app.services.alerting.messages.find_unclassified",
             return_value=[{"id": 1, "room_id": "G1", "text": None, "ts": 1000}],
         ):
-            alerting.scan_and_alert(conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier)
+            alerting.scan_and_alert(conn, classifier=mock_classifier, notifier=mock_notifier)
 
         mock_classifier.classify_batch.assert_not_called()
 
@@ -37,10 +37,10 @@ class TestScanAndAlert:
         mock_notifier = MagicMock()
 
         with patch(
-            "app.services.alerting.messages.find_by_room_in_window",
+            "app.services.alerting.messages.find_unclassified",
             return_value=[{"id": 1, "room_id": "G1", "text": "今天天氣真好", "ts": 1000}],
         ):
-            alerting.scan_and_alert(conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier)
+            alerting.scan_and_alert(conn, classifier=mock_classifier, notifier=mock_notifier)
 
         mock_classifier.classify_batch.assert_called_once()
         prompt_arg, expected_ids_arg = mock_classifier.classify_batch.call_args[0]
@@ -54,13 +54,13 @@ class TestScanAndAlert:
         mock_notifier = MagicMock()
 
         with patch(
-            "app.services.alerting.messages.find_by_room_in_window",
+            "app.services.alerting.messages.find_unclassified",
             return_value=[
                 {"id": 1, "room_id": "G1", "text": "hello from G1", "ts": 1000},
                 {"id": 2, "room_id": "G2", "text": "hello from G2", "ts": 1000},
             ],
         ):
-            alerting.scan_and_alert(conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier)
+            alerting.scan_and_alert(conn, classifier=mock_classifier, notifier=mock_notifier)
 
         assert mock_classifier.classify_batch.call_count == 2
         called_expected_ids = {
@@ -68,3 +68,34 @@ class TestScanAndAlert:
             for call in mock_classifier.classify_batch.call_args_list
         }
         assert called_expected_ids == {frozenset({1}), frozenset({2})}
+
+    def test_backlog_is_capped_per_room_oldest_first(self):
+        """After an extended outage, a room could have a large backlog of
+        never-classified messages -- max_messages_per_room caps how many go
+        into a single batch call (oldest first, per
+        messages.find_unclassified's ordering), so the rest wait for a
+        later scan instead of flooding one LLM call.
+        """
+        conn = MagicMock()
+        mock_classifier = MagicMock()
+        mock_classifier.classify_batch.return_value = {
+            1: ClassifierResult(is_action_item=False, description=None, confidence=0.1),
+            2: ClassifierResult(is_action_item=False, description=None, confidence=0.1),
+        }
+        mock_notifier = MagicMock()
+
+        with patch(
+            "app.services.alerting.messages.find_unclassified",
+            return_value=[
+                {"id": 1, "room_id": "G1", "text": "oldest", "ts": 1000},
+                {"id": 2, "room_id": "G1", "text": "middle", "ts": 2000},
+                {"id": 3, "room_id": "G1", "text": "newest", "ts": 3000},
+            ],
+        ):
+            alerting.scan_and_alert(
+                conn, classifier=mock_classifier, notifier=mock_notifier, max_messages_per_room=2
+            )
+
+        mock_classifier.classify_batch.assert_called_once()
+        _, expected_ids_arg = mock_classifier.classify_batch.call_args[0]
+        assert expected_ids_arg == {1, 2}

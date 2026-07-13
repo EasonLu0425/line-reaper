@@ -52,7 +52,7 @@ class TestScanAndAlertWithoutManager:
         with caplog.at_level(logging.ERROR):
             notifier = build_notifier(conn, _FakeSettings(), dry_run=False)
             notified_ids = alerting.scan_and_alert(
-                conn, window_min=60, classifier=mock_classifier, notifier=notifier
+                conn, classifier=mock_classifier, notifier=notifier
             )
 
         # Nothing was actually notified -- the action item must NOT be
@@ -83,7 +83,7 @@ class TestScanAndAlertWithoutManager:
 
         no_manager_notifier = build_notifier(conn, _FakeSettings(), dry_run=False)
         first_pass_ids = alerting.scan_and_alert(
-            conn, window_min=60, classifier=mock_classifier, notifier=no_manager_notifier
+            conn, classifier=mock_classifier, notifier=no_manager_notifier
         )
         assert first_pass_ids == []
 
@@ -93,7 +93,7 @@ class TestScanAndAlertWithoutManager:
 
         working_notifier = MagicMock()
         second_pass_ids = alerting.scan_and_alert(
-            conn, window_min=60, classifier=mock_classifier, notifier=working_notifier
+            conn, classifier=mock_classifier, notifier=working_notifier
         )
 
         assert len(second_pass_ids) == 1

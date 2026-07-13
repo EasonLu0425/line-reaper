@@ -84,9 +84,7 @@ class TestRunAlertScanCLI:
 
         with patch("jobs.run_alert_scan.default_llm_call") as mock_default_llm_call, \
                 patch("app.line.client.LineClient.push_text") as mock_push_text:
-            exit_code = run_alert_scan.main(
-                ["--window-min", "30", "--dry-run", "--db-path", str(db_path)]
-            )
+            exit_code = run_alert_scan.main(["--dry-run", "--db-path", str(db_path)])
 
         assert exit_code == 0
         out_lines = [line for line in capsys.readouterr().out.strip().splitlines() if line]
@@ -110,7 +108,7 @@ class TestRunAlertScanCLI:
         get_settings.cache_clear()
         db_path = tmp_path / "test.db"
 
-        exit_code = run_alert_scan.main(["--window-min", "30", "--db-path", str(db_path)])
+        exit_code = run_alert_scan.main(["--db-path", str(db_path)])
 
         assert exit_code == 0
         assert db_path.exists()

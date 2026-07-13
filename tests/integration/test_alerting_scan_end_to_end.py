@@ -49,7 +49,7 @@ class TestScanAndAlertEndToEnd:
         mock_notifier = MagicMock()
 
         notified_ids = alerting.scan_and_alert(
-            conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier
+            conn, classifier=mock_classifier, notifier=mock_notifier
         )
 
         assert len(notified_ids) == 1
@@ -70,7 +70,7 @@ class TestScanAndAlertEndToEnd:
         mock_notifier = MagicMock()
 
         notified_ids = alerting.scan_and_alert(
-            conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier
+            conn, classifier=mock_classifier, notifier=mock_notifier
         )
 
         assert notified_ids == []
@@ -98,7 +98,7 @@ class TestScanAndAlertEndToEnd:
         mock_notifier = MagicMock()
 
         notified_ids = alerting.scan_and_alert(
-            conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier
+            conn, classifier=mock_classifier, notifier=mock_notifier
         )
 
         assert notified_ids == [existing_id]
@@ -125,7 +125,7 @@ class TestScanAndAlertEndToEnd:
         mock_notifier = MagicMock()
 
         notified_ids = alerting.scan_and_alert(
-            conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier
+            conn, classifier=mock_classifier, notifier=mock_notifier
         )
 
         assert notified_ids == []
@@ -143,7 +143,7 @@ class TestScanAndAlertEndToEnd:
         failing_notifier.notify.side_effect = RuntimeError("LINE push failed")
 
         notified_ids = alerting.scan_and_alert(
-            conn, window_min=60, classifier=mock_classifier, notifier=failing_notifier
+            conn, classifier=mock_classifier, notifier=failing_notifier
         )
 
         assert notified_ids == []
@@ -156,7 +156,7 @@ class TestScanAndAlertEndToEnd:
         # A later scan (with a working notifier) retries the still-open item.
         working_notifier = MagicMock()
         retried_ids = alerting.scan_and_alert(
-            conn, window_min=60, classifier=mock_classifier, notifier=working_notifier
+            conn, classifier=mock_classifier, notifier=working_notifier
         )
 
         assert len(retried_ids) == 1
@@ -178,7 +178,7 @@ class TestScanAndAlertEndToEnd:
         mock_notifier = MagicMock()
 
         preview_ids = alerting.scan_and_alert(
-            conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier, dry_run=True
+            conn, classifier=mock_classifier, notifier=mock_notifier, dry_run=True
         )
 
         assert preview_ids == [message_id]
@@ -186,6 +186,47 @@ class TestScanAndAlertEndToEnd:
 
         count = conn.execute("SELECT COUNT(*) FROM action_items").fetchone()[0]
         assert count == 0
+
+    def test_classified_message_is_not_reclassified_on_a_later_scan(self, conn):
+        """Once a room's batch succeeds, its messages must be marked
+        classified so a later scan (e.g. the next cron tick) does not send
+        them to the LLM again -- this is the core guarantee replacing the
+        old time-window approach.
+        """
+        now_ms = int(time.time() * 1000)
+        message_id = _insert_message(conn, ts=now_ms)
+
+        mock_classifier = MagicMock()
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=False, description=None, confidence=0.1)
+        }
+        mock_notifier = MagicMock()
+
+        alerting.scan_and_alert(conn, classifier=mock_classifier, notifier=mock_notifier)
+        alerting.scan_and_alert(conn, classifier=mock_classifier, notifier=mock_notifier)
+
+        mock_classifier.classify_batch.assert_called_once()
+
+        row = conn.execute("SELECT classified_at FROM messages WHERE id = ?", (message_id,)).fetchone()
+        assert row["classified_at"] is not None
+
+    def test_dry_run_never_marks_messages_classified(self, conn):
+        """A dry run must never mark messages classified, or a real run
+        afterwards would silently never see them again.
+        """
+        now_ms = int(time.time() * 1000)
+        message_id = _insert_message(conn, ts=now_ms)
+
+        mock_classifier = MagicMock()
+        mock_classifier.classify_batch.return_value = {
+            message_id: ClassifierResult(is_action_item=False, description=None, confidence=0.1)
+        }
+        mock_notifier = MagicMock()
+
+        alerting.scan_and_alert(conn, classifier=mock_classifier, notifier=mock_notifier, dry_run=True)
+
+        row = conn.execute("SELECT classified_at FROM messages WHERE id = ?", (message_id,)).fetchone()
+        assert row["classified_at"] is None
 
     def test_dry_run_does_not_retry_pre_existing_open_items(self, conn):
         now_ms = int(time.time() * 1000)
@@ -201,7 +242,7 @@ class TestScanAndAlertEndToEnd:
         mock_notifier = MagicMock()
 
         preview_ids = alerting.scan_and_alert(
-            conn, window_min=60, classifier=mock_classifier, notifier=mock_notifier, dry_run=True
+            conn, classifier=mock_classifier, notifier=mock_notifier, dry_run=True
         )
 
         mock_notifier.notify.assert_not_called()

@@ -57,18 +57,32 @@ def _notify_and_transition(conn: sqlite3.Connection, action_item_id: int, notifi
         return False
 
 
+DEFAULT_MAX_MESSAGES_PER_ROOM_PER_SCAN = 200
+
+
 def scan_and_alert(
     conn: sqlite3.Connection,
-    window_min: int,
     classifier: Any,
     notifier: Any,
     dry_run: bool = False,
+    max_messages_per_room: int = DEFAULT_MAX_MESSAGES_PER_ROOM_PER_SCAN,
 ) -> list[int]:
-    """Scan the recent window, group its messages by room, and for each room
-    with at least one message call `classifier.classify_batch` once (see
+    """Group every not-yet-classified message (`messages.classified_at IS
+    NULL`, see `app.repositories.messages.find_unclassified`) by room, and
+    for each room with at least one such message call
+    `classifier.classify_batch` once (see
     `app.services.classifier.BatchClassifier`) to judge every message in
     that room's batch, then advance the action_items state machine +
     `notifier` for each positive result.
+
+    Reads by "not yet classified" rather than a fixed recent time window --
+    a window has to be tuned to exactly match the cron interval (too wide
+    re-classifies the same messages repeatedly; too narrow silently skips
+    messages if a scan runs late), while "not yet classified" is correct
+    regardless of timing. Each room's batch is capped to the oldest
+    `max_messages_per_room` unclassified messages per scan, so a long
+    backlog (e.g. after an extended outage) drains gradually across
+    multiple scans instead of flooding a single LLM call.
 
     Also retries any pre-existing "open" action items first (created on a
     previous run whose LINE push failed), so a transient notifier failure
@@ -76,11 +90,13 @@ def scan_and_alert(
 
     `dry_run`: when True, this is a read-only preview -- `conn` may be a
     real production database (opened normally, not an isolated throwaway),
-    so no mutation may happen: the stale-"open"-item retry pass and
-    action_item creation/transition/notification are all skipped. Message
-    ids with a positive classification are still returned (as a preview of
-    what would be alerted on), but `notifier.notify` is never invoked and
-    nothing is written to the DB.
+    so no mutation may happen: the stale-"open"-item retry pass,
+    `mark_classified`, and action_item creation/transition/notification are
+    all skipped (a dry run must never mark messages classified, or a real
+    run would silently never see them again). Message ids with a positive
+    classification are still returned (as a preview of what would be
+    alerted on), but `notifier.notify` is never invoked and nothing is
+    written to the DB.
     """
     result_ids: list[int] = []
 
@@ -89,16 +105,13 @@ def scan_and_alert(
             if _notify_and_transition(conn, stale_item["id"], notifier):
                 result_ids.append(stale_item["id"])
 
-    now_ms = int(time.time() * 1000)
-    start = now_ms - window_min * 60 * 1000
-
-    recent_messages = [
-        row for row in messages.find_by_room_in_window(conn, None, start, now_ms) if row["text"]
-    ]
+    unclassified = [row for row in messages.find_unclassified(conn) if row["text"]]
 
     rows_by_room: dict[str, list[sqlite3.Row]] = {}
-    for row in recent_messages:
-        rows_by_room.setdefault(row["room_id"], []).append(row)
+    for row in unclassified:
+        room_rows = rows_by_room.setdefault(row["room_id"], [])
+        if len(room_rows) < max_messages_per_room:
+            room_rows.append(row)
 
     for room_id, room_rows in rows_by_room.items():
         expected_ids = {row["id"] for row in room_rows}
@@ -106,14 +119,19 @@ def scan_and_alert(
             results = classifier.classify_batch(_build_batch_prompt(room_rows), expected_ids)
         except Exception:
             # A malformed/unparseable batch response must not abort the
-            # whole scan -- log and skip this room; its messages will be
-            # re-classified on the next scan (still within the window).
+            # whole scan -- log and skip this room; its messages stay
+            # unclassified and will be retried on the next scan.
             logger.exception(
                 "Failed to batch-classify room_id=%s (%d message(s)); skipping this room this scan",
                 room_id,
                 len(room_rows),
             )
             continue
+
+        if not dry_run:
+            messages.mark_classified(
+                conn, [row["id"] for row in room_rows], int(time.time() * 1000)
+            )
 
         for row in room_rows:
             result = results.get(row["id"])

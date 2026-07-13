@@ -15,10 +15,23 @@ CREATE TABLE IF NOT EXISTS messages (
     type TEXT NOT NULL,
     text TEXT,
     raw_json TEXT NOT NULL,
-    line_message_id TEXT
+    line_message_id TEXT,
+    -- NULL = not yet processed by an alerting-scan batch classification
+    -- (see app.services.alerting.scan_and_alert /
+    -- app.repositories.messages.find_unclassified / mark_classified).
+    -- Epoch-ms timestamp of when it was classified, same unit as `ts`.
+    -- Scoped to the alerting pipeline only -- app.services.summarizer's
+    -- daily digest intentionally re-reads every message in a day window
+    -- regardless of this column.
+    classified_at INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_room_ts ON messages(room_id, ts);
+
+-- idx_messages_unclassified is created in Python (app.db.engine.init_schema),
+-- not here -- it must run after the classified_at backfill (_ensure_column),
+-- since executing it here would fail on a pre-existing DB where this
+-- CREATE TABLE IF NOT EXISTS is a no-op and the column doesn't exist yet.
 
 -- LINE webhooks are at-least-once delivery; a redelivered message carries
 -- the same message id, so this partial unique index (NULL allowed/ignored)
