@@ -66,6 +66,7 @@ def scan_and_alert(
     notifier: Any,
     dry_run: bool = False,
     max_messages_per_room: int = DEFAULT_MAX_MESSAGES_PER_ROOM_PER_SCAN,
+    manager_role: str = "",
 ) -> list[int]:
     """Group every not-yet-classified message (`messages.classified_at IS
     NULL`, see `app.repositories.messages.find_unclassified`) by room, and
@@ -116,7 +117,9 @@ def scan_and_alert(
     for room_id, room_rows in rows_by_room.items():
         expected_ids = {row["id"] for row in room_rows}
         try:
-            results = classifier.classify_batch(_build_batch_prompt(room_rows), expected_ids)
+            results = classifier.classify_batch(
+                _build_batch_prompt(room_rows, manager_role), expected_ids
+            )
         except Exception:
             # A malformed/unparseable batch response must not abort the
             # whole scan -- log and skip this room; its messages stay
@@ -170,25 +173,51 @@ def scan_and_alert(
     return result_ids
 
 
-def _build_batch_prompt(rows: list[sqlite3.Row]) -> str:
+def _build_batch_prompt(rows: list[sqlite3.Row], manager_role: str = "") -> str:
     """Build the batch-classification prompt for one room's worth of
     messages, each tagged with its `messages.id` (the `message_id` a caller
     must pass through to `action_items.create_action_item` -- see
     `app.repositories.action_items` -- so the response is keyed by that same
     column, not an invented identifier).
+
+    `manager_role` (from `app.config.Settings.manager_role`, set via the
+    `jobs.configure` wizard) tells the LLM what kind of manager is reading
+    the results, so "needs follow-up" is judged against that role instead
+    of a fixed example. This project is used across departments (IT, sales,
+    HR, ...), not just IT -- a hardcoded example like "a system malfunction"
+    biases the model toward technical-incident framing and under-judges
+    e.g. a sales manager's "customer threatening to cancel". When no role
+    is configured, fall back to a department-neutral (not IT-specific)
+    default.
     """
     lines = "\n".join(f"[message_id={row['id']}] {row['text']}" for row in rows)
+    if manager_role:
+        judge_instruction = (
+            f'The manager reading the results has this role: "{manager_role}". '
+            "Judge each message by whether someone in that role would need "
+            "to personally follow up on it -- what counts as follow-up-"
+            "worthy varies by role (e.g. a system outage matters to an IT "
+            "manager, a customer threatening to cancel matters to a sales "
+            "manager, a safety incident matters to an operations manager); "
+            "judge from that specific role's perspective, not a generic "
+            "notion of 'urgent'."
+        )
+    else:
+        judge_instruction = (
+            "Determine whether each message represents an action item a "
+            "manager needs to personally follow up on (e.g. an unresolved "
+            "problem, a customer or process issue, an explicit request for "
+            "the manager's attention)."
+        )
     return (
         "Below are recent chat messages from a company group chat, each "
-        "prefixed with its message_id. For EACH message, determine whether "
-        "it represents an action item a manager needs to follow up on "
-        "(e.g. a system malfunction, an unresolved problem, an explicit "
-        "request for the manager's attention) -- not routine chit-chat or "
-        "small talk. Respond with a JSON array only, exactly one object "
-        "per input message_id (do not omit or invent ids), in this exact "
-        'shape: [{"message_id": int, "is_action_item": bool, '
-        '"description": str|null, "confidence": float}]. If is_action_item '
-        "is true, write description in Traditional Chinese (繁體中文), not "
+        "prefixed with its message_id. " + judge_instruction + " Not "
+        "routine chit-chat or small talk. Respond with a JSON array only, "
+        "exactly one object per input message_id (do not omit or invent "
+        'ids), in this exact shape: [{"message_id": int, "is_action_item": '
+        'bool, "description": str|null, "confidence": float}]. If '
+        "is_action_item is true, write description in Traditional Chinese "
+        "(繁體中文), not "
         "Simplified Chinese, matching the language of the original "
         "message.\n\n" + lines
     )

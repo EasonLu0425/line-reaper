@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     # DEFAULT_OPENAI_MODEL -- see jobs.configure for a menu-driven way to
     # set this without risking a typo.
     llm_model: str = ""
+    # Free-text role/department description (e.g. "業務部經理", "IT維運主管")
+    # injected into the alerting batch-classification prompt so "needs
+    # follow-up" is judged for that role instead of a fixed IT-flavored
+    # example -- see app.services.alerting._build_batch_prompt. Empty
+    # (default) falls back to a department-neutral prompt.
+    manager_role: str = ""
     db_path: str = "line_reaper.db"
     # Shared secret a 1:1 DM must contain verbatim to self-register as a
     # manager (see app.services.query.is_manager_registration_attempt).

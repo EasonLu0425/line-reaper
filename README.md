@@ -50,6 +50,7 @@ cp .env.example .env
 | `OPENAI_API_KEY` | 要用 OpenAI 的話填這個（兩個LLM key填一個就好） |
 | `LLM_PROVIDER` | 留空自動偵測（兩個都填的話 anthropic 優先）；要強制指定就填 `anthropic` 或 `openai` |
 | `LLM_MODEL` | 留空用預設 model（`app/services/classifier.py` 裡的 `DEFAULT_ANTHROPIC_MODEL`/`DEFAULT_OPENAI_MODEL`）；要換別的可以手動填，但建議用下方的設定精靈選，不用自己打字怕拼錯 |
+| `MANAGER_ROLE` | 你的職位角色（例如「業務部經理」「IT維運主管」），會帶進待辦事項判斷的 prompt，讓 LLM 依你的角色判斷「這算不算我該處理的事」而不是套死一種（如系統故障）標準。留空 = 用通用判斷 |
 | `MANAGER_REGISTRATION_SECRET` | 自己設一個密語，主管私訊機器人打這個字串才能註冊成主管。**留空的話主管註冊功能整個關閉**（安全預設值） |
 | `DB_PATH` | 留空預設 `line_reaper.db` |
 

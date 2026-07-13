@@ -37,6 +37,7 @@ FIELD_ORDER = [
     "OPENAI_API_KEY",
     "LLM_PROVIDER",
     "LLM_MODEL",
+    "MANAGER_ROLE",
     "MANAGER_REGISTRATION_SECRET",
     "DB_PATH",
 ]
@@ -133,6 +134,12 @@ def run(env_path: Path = ENV_PATH) -> dict[str, str]:
             "\nLLM_PROVIDER 留空(自動偵測)時無法確定用哪一家的model清單，"
             "LLM_MODEL 保留原值不變 -- 之後選定廠商後可重跑此精靈再設。"
         )
+
+    values["MANAGER_ROLE"] = _prompt_text(
+        "\nMANAGER_ROLE (你的職位角色，例如「業務部經理」「IT維運主管」"
+        "「人資主管」，留空 = 用通用判斷標準，不特別針對任何部門)",
+        values["MANAGER_ROLE"],
+    )
 
     values["MANAGER_REGISTRATION_SECRET"] = _prompt_text(
         "\nMANAGER_REGISTRATION_SECRET (留空 = 停用主管註冊)",

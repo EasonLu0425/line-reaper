@@ -44,8 +44,8 @@ class TestRunAndWriteEnv:
     def test_run_writes_selected_provider_and_model(self, tmp_path):
         env_path = tmp_path / ".env"
         # Sequence: LINE_CHANNEL_ID, SECRET, TOKEN, ANTHROPIC_KEY, OPENAI_KEY,
-        # LLM_PROVIDER(choice), LLM_MODEL(choice), MANAGER_SECRET, DB_PATH
-        answers = ["G1", "", "", "", "sk-test", "3", "1", "shagalaga", ""]
+        # LLM_PROVIDER(choice), LLM_MODEL(choice), MANAGER_ROLE, MANAGER_SECRET, DB_PATH
+        answers = ["G1", "", "", "", "sk-test", "3", "1", "業務部經理", "shagalaga", ""]
         with patch("builtins.input", side_effect=answers):
             values = configure.run(env_path=env_path)
 
@@ -53,6 +53,7 @@ class TestRunAndWriteEnv:
         assert values["OPENAI_API_KEY"] == "sk-test"
         assert values["LLM_PROVIDER"] == "openai"
         assert values["LLM_MODEL"] == configure.OPENAI_MODEL_CHOICES[0]
+        assert values["MANAGER_ROLE"] == "業務部經理"
         assert values["MANAGER_REGISTRATION_SECRET"] == "shagalaga"
 
     def test_write_env_preserves_unmanaged_keys(self, tmp_path):

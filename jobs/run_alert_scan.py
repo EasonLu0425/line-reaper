@@ -101,6 +101,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             notifier=notifier,
             dry_run=args.dry_run,
             max_messages_per_room=args.max_batch_size,
+            manager_role=settings.manager_role,
         )
 
         if args.dry_run:
