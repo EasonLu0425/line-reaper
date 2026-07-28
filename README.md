@@ -1,29 +1,45 @@
 # line-reaper
 
-LINE 群組聊天監控機器人：被動記錄群組訊息，主動掃描出「待辦事項」並推播提醒主管；主管也可以直接私訊機器人查詢目前現況。
+LINE 群組聊天監控機器人：被動記錄群組訊息，主動掃描出「待辦事項」並推播提醒主管。
 
 ## 架構一覽
 
+**目前真實運作中的路徑**（本repo範圍外的部分已由外部n8n workflow負責，不在這個repo裡）：
+
 ```
-LINE群組訊息 → /webhook (FastAPI, <1s回應, 不call LLM)
-             → 寫入 SQLite (rooms/messages)
+LINE群組/1:1訊息 → n8n workflow (外部已設定好，不在此repo範圍內)
+                 → 寫入 OpenSearch (index alias: line-reaper-messages)
+                 → 檔案另存 MinIO
 
 cron定期執行:
-  jobs/run_alert_scan.py    抓還沒分類過的訊息 → 按房間batch丟LLM分類 → 推播待辦提醒
-  jobs/run_daily_summary.py 產生每個房間的每日摘要 → 推播
+  jobs/run_alert_scan_opensearch.py
+    抓 OpenSearch 裡還沒分類過的訊息 (classified_at 為空)
+    → 按房間batch丟LLM/本機claude CLI判斷 (ANALYSIS_MODE)
+    → 判斷為待辦事項的訊息推播給主管 (LINE push API)
+    → 成功推播後才標記 classified_at (失敗的話下次scan會連判斷帶推播一起重試)
 
-主管私訊機器人任意文字 → 即時回覆目前開放中的待辦事項 + 最新摘要 (不call LLM)
+  jobs/run_daily_summary_opensearch.py
+    彙整 OpenSearch 裡當天每個房間 (或 --rooms 指定) 的訊息
+    → 丟LLM/本機claude CLI產生摘要 (ANALYSIS_MODE)
+    → 寫入 line-reaper-summaries index alias
+    → 推播摘要digest給主管 (LINE push API)
 ```
 
-LLM provider 支援 Anthropic 或 OpenAI 二選一，自動偵測環境變數（見下方設定說明）。
+**這個app不再直接收LINE webhook**，也沒有FastAPI server —— LINE的webhook網址現在指向n8n，舊版的 `/webhook` 路由、SQLite ingestion/query/alerting/summarizer 整套legacy程式碼與對應測試都已經移除（decommission完成）。這個repo現在只剩兩支排程 job（見下方第6節）負責讀OpenSearch、跑LLM分類/摘要、推播LINE訊息。
+
+主管的LINE user_id有三種來源，依序嘗試：`MANAGER_LINE_USER_ID`（手動設定，優先權最高）→ 本機`.line_reaper_state.json`快取檔（第一次自動比對成功後寫入，之後排程直接讀這個檔案，不用每次都查OpenSearch）→ 都沒有的話才去OpenSearch比對`MANAGER_REGISTRATION_SECRET`找出對應的1:1私訊使用者，找到後立刻寫進`.line_reaper_state.json`（見下方 `app/services/manager_lookup.py` 說明）。`.line_reaper_state.json`已加進`.gitignore`，是程式自動產生的執行期狀態，不是你手動維護的設定，跟`.env`分開——想強制重新比對就刪掉這個檔案即可。不再有舊版那種「私訊機器人觸發註冊」的webhook流程，因為webhook本身已經收不到訊息了。
+
+至於「查詢目前待辦事項現況」這類臨時性需求，已經不是LINE私訊觸發的功能了——改為由操作者自己開一個 `claude -p` session 或寫個自訂 slash command，直接對OpenSearch裡的資料做self-service查詢，這個repo不會內建這類工具。
+
+LLM provider 支援 Anthropic / OpenAI / Gemini 三選一，或改用本機已登入的 `claude` CLI（`ANALYSIS_MODE=claude_cli`），自動偵測環境變數（見下方設定說明）。
 
 ## 前置需求
 
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)（Python 套件/環境管理工具）
 - 一個 LINE Official Account + Messaging API channel（[LINE Developers Console](https://developers.line.biz/console/) 建立）
-- Anthropic 或 OpenAI 的 API key（擇一即可）
-- 本機對外的 tunnel 工具：[ngrok](https://ngrok.com/download) 或 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（開發階段用，正式環境請改用有固定網域的正式部署）
+- Anthropic / OpenAI / Gemini 其中一個的 API key，或改用本機已登入的 `claude` CLI（擇一即可）
+- 一個可連線的 OpenSearch cluster，且已經有外部 n8n workflow 把LINE訊息寫進 `line-reaper-messages` index alias（這個workflow的建置不在本repo範圍內）
 
 ## 1. Clone + 安裝依賴
 
@@ -46,13 +62,16 @@ cp .env.example .env
 | `LINE_CHANNEL_ID` | LINE Developers Console → Messaging API channel → Basic settings |
 | `LINE_CHANNEL_SECRET` | 同上 → Basic settings → Channel secret |
 | `LINE_CHANNEL_ACCESS_TOKEN` | 同上 → Messaging API → Channel access token（長期）發行後貼上 |
+| `ANALYSIS_MODE` | 待辦事項判斷/每日摘要走同一套 pipeline（`BatchClassifier`/`opensearch_summarizer`），差別只在幫它們產生 `llm_call` 的後端：`llm`（預設，見下方 `LLM_PROVIDER`，呼叫OpenAI/Anthropic/Gemini API）或 `claude_cli`（不用付費API，改由本機已登入的 `claude` CLI subprocess 判斷，見 `app/services/llm_backend.py`）。兩種模式排程完全相同，見第6節 |
 | `ANTHROPIC_API_KEY` | 要用 Claude 的話填這個 |
 | `OPENAI_API_KEY` | 要用 OpenAI 的話填這個（兩個LLM key填一個就好） |
-| `LLM_PROVIDER` | 留空自動偵測（兩個都填的話 anthropic 優先）；要強制指定就填 `anthropic` 或 `openai` |
+| `LLM_PROVIDER` | 留空自動偵測（anthropic > openai > gemini 優先序，看哪個key有填）；要強制指定就填 `anthropic`、`openai` 或 `gemini` |
 | `LLM_MODEL` | 留空用預設 model（`app/services/classifier.py` 裡的 `DEFAULT_ANTHROPIC_MODEL`/`DEFAULT_OPENAI_MODEL`）；要換別的可以手動填，但建議用下方的設定精靈選，不用自己打字怕拼錯 |
 | `MANAGER_ROLE` | 你的職位角色（例如「業務部經理」「IT維運主管」），會帶進待辦事項判斷的 prompt，讓 LLM 依你的角色判斷「這算不算我該處理的事」而不是套死一種（如系統故障）標準。留空 = 用通用判斷 |
-| `MANAGER_REGISTRATION_SECRET` | 自己設一個密語，主管私訊機器人打這個字串才能註冊成主管。**留空的話主管註冊功能整個關閉**（安全預設值） |
-| `DB_PATH` | 留空預設 `line_reaper.db` |
+| `MANAGER_REGISTRATION_SECRET` | 密語，`jobs/run_alert_scan_opensearch.py` 每次執行時會拿這個字串去OpenSearch比對過去的1:1私訊，找出對應的主管 `user_id`（見 `app/services/manager_lookup.py`）。**留空的話等於停用這個自動比對機制**（安全預設值），此時必須改設 `MANAGER_LINE_USER_ID` 才推得出去 |
+| `MANAGER_LINE_USER_ID` | 主管的LINE user_id，手動設定的話優先權最高。留空 = 改用本機 `.line_reaper_state.json` 快取（第一次自動比對到後會寫入），快取也沒有才即時去OpenSearch比對 `MANAGER_REGISTRATION_SECRET` 找主管 |
+| `OPENSEARCH_URL` | OpenSearch cluster的base URL（例如 `http://localhost:9200`），n8n workflow寫入訊息、`jobs/run_alert_scan_opensearch.py` 讀取的地方 |
+| `OPENSEARCH_USERNAME` / `OPENSEARCH_PASSWORD` | OpenSearch的HTTP Basic Auth帳密，都留空 = 不送認證header |
 
 ### 用互動精靈設定 `.env`（可選，取代手動編輯）
 
@@ -62,104 +81,72 @@ uv run python -m jobs.configure
 
 會讀目前的 `.env`（沒有就當作全空），每個欄位可以按 Enter 保留原值或輸入新的；`LLM_PROVIDER`/`LLM_MODEL` 是選單式選擇，不會打錯字。最後會列出即將寫入的內容（密鑰類欄位會遮蔽顯示）再要求確認才真的寫檔。之後要改設定，隨時重跑這支即可。
 
-`DB_PATH` 沒填的話預設 `line_reaper.db`（SQLite 檔案，跑起來自動建表，不用手動 migrate）。
-
 ## 3. 跑測試（確認環境沒問題）
 
 ```bash
 uv run pytest -q
 ```
 
-應該全綠（147 個測試，含 unit/integration/e2e）。
+應該全綠（143 個測試，含 unit/integration/e2e）。
 
-## 4. 啟動 FastAPI server
+## 4. Ingestion：由外部 n8n workflow 負責（不在本repo）
 
-```bash
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
+這個app本身不起server、不收webhook。LINE的webhook網址指向一個外部已設定好的n8n workflow，由它負責接收LINE事件並寫進OpenSearch（`line-reaper-messages` index alias）+ 檔案存MinIO。這個workflow的建置、部署、維護都在本repo範圍之外。
 
-驗證：`curl http://localhost:8000/healthz` 應回 `{"status":"ok"}`。
+主管的身分改用「重新即時比對」：見上方 `MANAGER_LINE_USER_ID` / `MANAGER_REGISTRATION_SECRET` 說明和 `app/services/manager_lookup.py`。
 
-## 5. 開 tunnel 讓 LINE 打得到你的 webhook
+## 5. 把機器人加進要監控的群組
 
-開發階段用 ngrok 或 cloudflare quick tunnel 都可以，二選一：
+這一步還是必要的——n8n workflow抓的還是同一個LINE Official Account的事件，機器人本身還是要被邀進要監控的群組才收得到訊息。LINE Official Account Manager（[manager.line.biz](https://manager.line.biz)）→ 你的官方帳號 → 設定 → 回應設定，確認允許加入群組聊天，接著在手機LINE把機器人邀進要監控的群組即可。
 
-**Cloudflare（免費、無帳號即可用，但網址每次重啟都會換）**
-
-```bash
-cloudflared tunnel --url http://localhost:8000
-```
-
-Log 裡會印出類似 `https://xxxx-xxxx-xxxx-xxxx.trycloudflare.com` 的網址，記下來。**每次重開這個 tunnel 網址都會變**，換了要回 LINE Console 重新填 webhook URL。
-
-**ngrok（如果你有固定的免費靜態網域）**
-
-```bash
-ngrok http --domain=<你的固定網域> 8000
-```
-
-網址固定，重啟不用重填 webhook URL。免費版同時只能開一條 tunnel。
-
-## 6. 設定 LINE Webhook
-
-LINE Developers Console → 你的 channel → Messaging API 分頁 → Webhook settings：
-
-1. Webhook URL 填 `https://<你的tunnel網址>/webhook`
-2. 按 **Verify**，應顯示 Success
-3. **Use webhook** 開關打開
-4. 建議關閉 **Auto-reply messages**（避免LINE官方預設自動回覆干擾）
-
-## 7. 註冊主管
-
-1. 用手機掃 QR Code（LINE Developers Console 上找得到）加機器人好友
-2. 私訊機器人，輸入 `.env` 裡設的 `MANAGER_REGISTRATION_SECRET` 字串（要完全一致）
-3. 收到「已註冊為主管，之後可直接私訊查詢待辦事項。」即成功
-4. 之後私訊機器人任意文字，會直接回覆目前開放中的待辦事項 + 最新摘要
-
-**安全設計**：加好友（FOLLOW）本身不會自動變主管——這是任何陌生人都能做的公開動作。只有對到密語的 1:1 私訊才能註冊，避免陌生人偷看公司待辦事項。
-
-## 8. 把機器人加進要監控的群組
-
-LINE Official Account Manager（[manager.line.biz](https://manager.line.biz)）→ 你的官方帳號 → 設定 → 回應設定，確認允許加入群組聊天，接著在手機LINE把機器人邀進要監控的群組即可（機器人加入時會自動嘗試抓取群組名稱）。
-
-## 9. 排程兩支背景 job
+## 6. 排程背景 job
 
 用 crontab（`crontab -e`）或任何排程器排：
 
 ```cron
-*/10 * * * *  cd /path/to/line-reaper && uv run python -m jobs.run_alert_scan >> /var/log/line-reaper-alert.log 2>&1
-0 20 * * *    cd /path/to/line-reaper && uv run python -m jobs.run_daily_summary --date $(date +\%Y-\%m-\%d) >> /var/log/line-reaper-summary.log 2>&1
+0 * * * *     cd /path/to/line-reaper && uv run python -m jobs.run_alert_scan_opensearch >> /var/log/line-reaper-alert-os.log 2>&1
+0 20 * * *    cd /path/to/line-reaper && uv run python -m jobs.run_daily_summary_opensearch --date $(date +\%Y-\%m-\%d) >> /var/log/line-reaper-summary-os.log 2>&1
 ```
 
-`run_alert_scan` 抓的是「還沒被分類過」的訊息（`messages.classified_at IS NULL`），不是固定時間窗，所以排多勤都不會漏訊息也不會重複分類同一則。每個房間每次 scan 預設最多處理 200 則未分類訊息（`--max-batch-size` 可調），避免斷線很久之後恢復時，一次把整批積壓訊息塞進同一個LLM call。
-
-兩支都支援 `--dry-run`：只讀資料庫、不呼叫LLM、不推播、也不會標記訊息為已分類，可以先手動跑一次確認邏輯正常再排程：
+`run_alert_scan_opensearch` 抓的是OpenSearch裡「還沒被分類過」的訊息（`classified_at` 欄位為空），不是固定時間窗，所以排多勤都不會漏訊息也不會重複分類同一則。每個房間每次 scan 預設最多處理 200 則未分類訊息（`--max-batch-size` 可調）；`--fetch-size`（預設2000）是**跨所有房間**單次scan從OpenSearch抓取的總筆數上限——注意這是全域上限、不是每房間各自的上限，如果某一段時間單一房間訊息量特別大，理論上有可能把其他房間的份額擠掉，這點目前先不處理（這個bot個人/小規模使用場景下影響有限）。支援 `--dry-run`：只讀OpenSearch、不呼叫LLM、不查主管身分、不推播、也不會標記訊息為已分類：
 
 ```bash
-uv run python -m jobs.run_alert_scan --dry-run
-uv run python -m jobs.run_daily_summary --date 2026-07-13 --dry-run
+uv run python -m jobs.run_alert_scan_opensearch --dry-run
+```
+
+`run_daily_summary_opensearch` 彙整OpenSearch裡當天（或 `--rooms` 指定房間）的訊息、產生摘要寫進 `line-reaper-summaries` index alias（doc id 為 `{room_id}:{period_start}:{period_end}`，同房間同區間重跑會冪等覆寫，不會產生重複文件），再推播摘要digest給主管。房間清單預設用 `line-reaper-messages` 上的 `room_id` terms aggregation 抓「有訊息的房間」（OpenSearch沒有獨立的rooms表），沒有現成的房間顯示名稱可查，摘要裡的 `room_name` 目前留空（已知的小限制，之後如果需要可以再補）。同樣支援 `--dry-run`：只讀OpenSearch、不呼叫LLM、不查主管身分、不推播、也不會寫入摘要：
+
+```bash
+uv run python -m jobs.run_daily_summary_opensearch --date $(date +%Y-%m-%d) --dry-run
 ```
 
 ## 專案結構
 
 ```
 app/
-  main.py            FastAPI 入口
   config.py          .env → Settings
-  line/               LINE webhook簽章驗證 / event解析 / Messaging API封裝
-  api/                /webhook, /healthz
-  models/domain.py    共用 pydantic schema
-  repositories/       SQLite CRUD
-  db/                  連線管理 + schema.sql
+  line/
+    client.py           LINE Messaging API封裝（push/reply）
+  models/
+    classifier.py       ClassifierResult（LLM分類輸出schema）
+  opensearch/
+    client.py           OpenSearch REST API薄封裝 (search/update_doc/index_doc)
+  repositories/
+    opensearch_messages.py    OpenSearch訊息讀取/標記已分類
+    opensearch_rooms.py       OpenSearch房間清單聚合
+    opensearch_summaries.py   OpenSearch摘要寫入
   services/
-    ingestion.py       事件 → 寫入 rooms/messages
-    alerting.py         規則prescreen → LLM分類 → action_items狀態機 → 推播
-    classifier.py       LLM wrapper (Anthropic/OpenAI雙provider)
-    summarizer.py        每日房間摘要生成
-    notifier.py           組推播文字 + 呼叫LINE API
-    query.py               主管1:1查詢，直接組DB內容回答
+    opensearch_alerting.py  LLM batch分類 → 依classified_at狀態機 → 推播
+    manager_lookup.py       找主管user_id：MANAGER_LINE_USER_ID > .line_reaper_state.json快取 > 即時比對OpenSearch 1:1私訊(找到後寫入快取)
+    classifier.py       LLM wrapper (Anthropic/OpenAI/Gemini三provider)
+    llm_backend.py        依 ANALYSIS_MODE 組出 llm_call：llm→classifier.default_llm_call，claude_cli→claude_cli.build_claude_cli_call
+    claude_cli.py          本機 `claude` CLI subprocess 包成 llm_call（ANALYSIS_MODE=claude_cli 用）
+    opensearch_summarizer.py  每日房間摘要生成，寫入 line-reaper-summaries
+    notifier.py           組推播文字 + Notifier/NullNotifier/NoManagerNotifier
+    document_search.py     關鍵字提及 → 同房間附近時間點的檔案關聯查詢
 jobs/
-  run_alert_scan.py     CLI: 定期掃描並推播待辦提醒
-  run_daily_summary.py  CLI: 產生並推播每日摘要
+  configure.py                    CLI: 互動式 .env 設定精靈
+  run_alert_scan_opensearch.py    CLI: 定期掃描OpenSearch並推播待辦提醒
+  run_daily_summary_opensearch.py CLI: 定期從OpenSearch產生並推播每日摘要
 tests/                  unit / integration / e2e
 ```

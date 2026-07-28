@@ -2,10 +2,10 @@
 
 `llm_call` is injected (a `Callable[[str], str]` that takes a prompt and
 returns the raw text response) so tests never hit a real API. In production
-this is populated with a thin wrapper around either the Anthropic Claude API
-or the OpenAI Chat Completions API -- see `default_llm_call` and
-`resolve_llm_provider` below. Both providers are supported side by side so
-an operator can use whichever API key they have.
+this is populated with a thin wrapper around the Anthropic Claude API, the
+OpenAI Chat Completions API, or the Google Gemini API -- see
+`default_llm_call` and `resolve_llm_provider` below. All three providers are
+supported side by side so an operator can use whichever API key they have.
 """
 
 from __future__ import annotations
@@ -16,41 +16,52 @@ from typing import Callable, Optional
 
 from pydantic import ValidationError
 
-from app.models.domain import ClassifierResult
+from app.models.classifier import ClassifierResult
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 
 def resolve_llm_provider(
-    anthropic_api_key: str = "", openai_api_key: str = "", provider: str = ""
+    anthropic_api_key: str = "",
+    openai_api_key: str = "",
+    gemini_api_key: str = "",
+    provider: str = "",
 ) -> str:
     """Decide which LLM provider to use.
 
-    An explicit `provider` ("anthropic" or "openai") always wins. Otherwise,
-    auto-detect from whichever API key is non-empty -- Anthropic takes
-    priority if both are set (arbitrary but documented tie-break; set
-    `provider` explicitly to force the other one). Raises `ValueError` if
-    neither key is set, or if `provider` is set to something unrecognized.
+    An explicit `provider` ("anthropic", "openai", or "gemini") always
+    wins. Otherwise, auto-detect from whichever API key is non-empty --
+    Anthropic takes priority over OpenAI, which takes priority over
+    Gemini, if more than one is set (arbitrary but documented tie-break;
+    set `provider` explicitly to force a specific one). Raises
+    `ValueError` if no key is set, or if `provider` is set to something
+    unrecognized.
     """
     if provider:
-        if provider not in ("anthropic", "openai"):
-            raise ValueError(f"Unknown llm_provider: {provider!r} (expected 'anthropic' or 'openai')")
+        if provider not in ("anthropic", "openai", "gemini"):
+            raise ValueError(
+                f"Unknown llm_provider: {provider!r} (expected 'anthropic', 'openai', or 'gemini')"
+            )
         return provider
     if anthropic_api_key:
         return "anthropic"
     if openai_api_key:
         return "openai"
+    if gemini_api_key:
+        return "gemini"
     raise ValueError(
-        "No LLM provider configured -- set ANTHROPIC_API_KEY or OPENAI_API_KEY"
+        "No LLM provider configured -- set ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY"
     )
 
 
 def default_llm_call(
     anthropic_api_key: str = "",
     openai_api_key: str = "",
+    gemini_api_key: str = "",
     provider: str = "",
     model: Optional[str] = None,
 ) -> Callable[[str], str]:
@@ -62,7 +73,7 @@ def default_llm_call(
     `Callable[[str], str]` shape, keeping the provider SDK imports local to
     where they are actually needed (and out of the unit test import graph).
     """
-    resolved = resolve_llm_provider(anthropic_api_key, openai_api_key, provider)
+    resolved = resolve_llm_provider(anthropic_api_key, openai_api_key, gemini_api_key, provider)
 
     if resolved == "anthropic":
         chosen_model = model or DEFAULT_ANTHROPIC_MODEL
@@ -79,6 +90,18 @@ def default_llm_call(
             return "".join(
                 block.text for block in response.content if getattr(block, "type", None) == "text"
             )
+
+        return _call
+
+    if resolved == "gemini":
+        chosen_model = model or DEFAULT_GEMINI_MODEL
+
+        def _call(prompt: str) -> str:
+            from google import genai
+
+            client = genai.Client(api_key=gemini_api_key)
+            response = client.models.generate_content(model=chosen_model, contents=prompt)
+            return response.text or ""
 
         return _call
 
@@ -112,7 +135,6 @@ class BatchClassifier:
     scan per room rather than one call per candidate message -- is also
     cheaper for busy rooms.
     """
-
     def __init__(self, llm_call: Callable[[str], str], max_retries: int = 2) -> None:
         self._llm_call = llm_call
         self._max_retries = max_retries

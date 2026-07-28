@@ -1,32 +1,86 @@
-"""Notifier service: compose push content, call app.line.client, and decide
-which notifier implementation a CLI job should use.
+"""Notifier service: compose push content and provide the notifier
+implementations used by the OpenSearch-based CLI jobs.
 
-Exercised indirectly by `app.services.alerting.scan_and_alert` via the
-`Notifier` adapter, and directly by `jobs.run_alert_scan` /
-`jobs.run_daily_summary` via `build_notifier`.
+Exercised indirectly by `app.services.opensearch_alerting.scan_and_alert`
+via the `Notifier` adapter, and directly by `jobs.run_alert_scan_opensearch`
+/ `jobs.run_daily_summary_opensearch`, which construct `Notifier` /
+`NullNotifier` / `NoManagerNotifier` themselves using
+`app.services.manager_lookup.resolve_manager_user_id` to resolve the
+manager's LINE user id (no persisted manager repository involved).
 """
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
-from app.line.client import LineClient
-from app.repositories import manager as manager_repo
 
-logger = logging.getLogger(__name__)
+def format_action_items_message(action_items: list[dict[str, Any]]) -> str:
+    """Compose one push message body summarizing every action item in a
+    scan pass, instead of one push per item -- a room with several
+    action items in the same scan used to trigger a separate LINE push
+    per item, flooding the manager with back-to-back messages.
+
+    Prefers the human-readable `room_name` (see
+    `app.services.alerting._attach_room_names`) when present, falling
+    back to the raw `room_id` (LINE groupId) when no name is on record.
+    """
+    parts = [f"[待辦事項提醒] 共 {len(action_items)} 件待辦事項"]
+    for action_item in action_items:
+        room_name = action_item["room_name"] if "room_name" in action_item.keys() else None
+        room_id = action_item["room_id"] if "room_id" in action_item.keys() else None
+        room_label = room_name or room_id
+        description = action_item["description"] if "description" in action_item.keys() else ""
+        parts.append(f"\n聊天室: {room_label}\n內容: {description}")
+    return "\n".join(parts)
 
 
-def format_action_item_message(action_item: dict[str, Any]) -> str:
-    """Compose the push message body for a single action item."""
-    room_id = action_item["room_id"] if "room_id" in action_item.keys() else None
-    description = action_item["description"] if "description" in action_item.keys() else ""
-    return f"[待辦事項提醒]\n聊天室: {room_id}\n內容: {description}"
+LINE_TEXT_MESSAGE_MAX_LENGTH = 5000
 
 
-def notify_manager(client: Any, manager_user_id: str, action_item: dict[str, Any]) -> None:
-    """Push a formatted action-item alert to the manager via `client`."""
-    text = format_action_item_message(action_item)
+def chunk_action_items_for_push(
+    action_items: list[dict[str, Any]], max_length: int = LINE_TEXT_MESSAGE_MAX_LENGTH
+) -> list[list[dict[str, Any]]]:
+    """Split `action_items` into groups whose formatted push text (see
+    `format_action_items_message`) each stay within LINE's per-message
+    character limit.
+
+    A backlog after an extended outage can span far more items than fit
+    in one LINE TextMessage (max 5000 characters) -- pushing them all as
+    a single unbounded message would make `client.push_text` raise on
+    every scan, and `app.services.alerting`'s retry pass would keep
+    re-collecting the exact same oversized batch forever (a permanent
+    notification black hole instead of a transient, retryable failure).
+    Splitting into size-bounded chunks means only the chunk that is
+    still too large keeps failing, while the rest go through normally.
+
+    Grouping is greedy: items are appended to the current chunk until
+    adding the next one would exceed `max_length`, at which point a new
+    chunk starts. A single item whose own formatted entry already
+    exceeds `max_length` still gets its own (still over-length) chunk --
+    that item's push may still fail, but it no longer blocks every other
+    item in the same scan.
+    """
+    if not action_items:
+        return []
+
+    chunks: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for action_item in action_items:
+        candidate = current + [action_item]
+        if current and len(format_action_items_message(candidate)) > max_length:
+            chunks.append(current)
+            current = [action_item]
+        else:
+            current = candidate
+    chunks.append(current)
+    return chunks
+
+
+def notify_manager_action_items(
+    client: Any, manager_user_id: str, action_items: list[dict[str, Any]]
+) -> None:
+    """Push a single formatted alert covering `action_items` to the manager."""
+    text = format_action_items_message(action_items)
     client.push_text(manager_user_id, text)
 
 
@@ -50,7 +104,7 @@ def notify_manager_daily_summary(
 
 
 class Notifier:
-    """Adapter exposing `.notify(action_item)` / `.notify_daily_summary(...)`.
+    """Adapter exposing `.notify_batch(action_items)` / `.notify_daily_summary(...)`.
 
     Bridges the generic `notifier` dependency expected by
     `app.services.alerting.scan_and_alert` (and `jobs.run_daily_summary`)
@@ -62,8 +116,8 @@ class Notifier:
         self._client = client
         self._manager_user_id = manager_user_id
 
-    def notify(self, action_item: dict[str, Any]) -> None:
-        notify_manager(self._client, self._manager_user_id, action_item)
+    def notify_batch(self, action_items: list[dict[str, Any]]) -> None:
+        notify_manager_action_items(self._client, self._manager_user_id, action_items)
 
     def notify_daily_summary(self, date: str, room_summaries: list[dict[str, Any]]) -> None:
         notify_manager_daily_summary(self._client, self._manager_user_id, date, room_summaries)
@@ -77,7 +131,7 @@ class NullNotifier:
     class alone), but it is kept safely inert as a defensive fallback.
     """
 
-    def notify(self, action_item: Any) -> None:
+    def notify_batch(self, action_items: list[Any]) -> None:
         return None
 
     def notify_daily_summary(self, date: str, room_summaries: list[dict[str, Any]]) -> None:
@@ -93,12 +147,13 @@ class NoManagerNotifier:
 
     Raises (rather than succeeding silently) so a missing manager can
     never be mistaken for a successful push -- e.g.
-    `app.services.alerting._notify_and_transition`'s except-based retry
-    logic correctly leaves the action item "open" (instead of marking it
-    "notified" without an actual push ever happening) when this fires.
+    `app.services.alerting._notify_and_transition_batch`'s except-based
+    retry logic correctly leaves the action items "open" (instead of
+    marking them "notified" without an actual push ever happening) when
+    this fires.
     """
 
-    def notify(self, action_item: Any) -> None:
+    def notify_batch(self, action_items: list[Any]) -> None:
         raise NoManagerRegisteredError(
             "No manager registered in manager_profile; cannot push action-item alert"
         )
@@ -107,29 +162,3 @@ class NoManagerNotifier:
         raise NoManagerRegisteredError(
             "No manager registered in manager_profile; cannot push daily summary"
         )
-
-
-def build_notifier(conn: Any, settings: Any, dry_run: bool) -> Any:
-    """Shared notifier-construction policy used by both CLI jobs.
-
-    - `dry_run=True` -> `NullNotifier` (never pushes; callers should also
-      avoid invoking notify at all in dry-run where practical).
-    - No manager registered -> `NoManagerNotifier` (raises on notify*, so
-      it is never mistaken for a successful push).
-    - Otherwise -> `Notifier` bound to the most recently registered
-      manager and a `LineClient` built from
-      `settings.line_channel_access_token`.
-    """
-    if dry_run:
-        return NullNotifier()
-
-    managers = manager_repo.list_managers(conn)
-    if not managers:
-        logger.error(
-            "No manager registered in manager_profile; notifications cannot be pushed "
-            "until a manager follows the LINE bot"
-        )
-        return NoManagerNotifier()
-
-    client = LineClient(settings.line_channel_access_token)
-    return Notifier(client, managers[0]["line_user_id"])

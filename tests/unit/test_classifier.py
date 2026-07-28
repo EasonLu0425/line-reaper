@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.models.domain import ClassifierResult
+from app.models.classifier import ClassifierResult
 from app.services.classifier import BatchClassifier
 
 

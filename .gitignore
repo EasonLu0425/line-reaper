@@ -1,4 +1,5 @@
 .env
+.line_reaper_state.json
 node_modules/
 dist/
 *.db

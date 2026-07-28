@@ -3,12 +3,13 @@ resolve_llm_provider.
 
 Added to close a coverage gap: tests/unit/test_classifier.py only exercises
 the `Classifier` class with an injected fake `llm_call`; `default_llm_call`
-(the real Anthropic/OpenAI wrappers) had no test. Both providers are
-supported side by side (see module docstring in app/services/classifier.py)
--- the caller's `provider` explicit override wins, otherwise whichever API
-key is non-empty is auto-detected (Anthropic takes priority if both are
-set). The `anthropic`/`openai` SDK calls themselves are always mocked so no
-real network/API call is ever made.
+(the real Anthropic/OpenAI/Gemini wrappers) had no test. All three
+providers are supported side by side (see module docstring in
+app/services/classifier.py) -- the caller's `provider` explicit override
+wins, otherwise whichever API key is non-empty is auto-detected (Anthropic
+takes priority over OpenAI, which takes priority over Gemini, if more than
+one is set). The `anthropic`/`openai`/`google.genai` SDK calls themselves
+are always mocked so no real network/API call is ever made.
 """
 
 import sys
@@ -19,6 +20,7 @@ import pytest
 
 from app.services.classifier import (
     DEFAULT_ANTHROPIC_MODEL,
+    DEFAULT_GEMINI_MODEL,
     DEFAULT_OPENAI_MODEL,
     default_llm_call,
     resolve_llm_provider,
@@ -38,16 +40,22 @@ class TestResolveLlmProvider:
     def test_auto_detects_openai_when_only_openai_key_set(self):
         assert resolve_llm_provider(anthropic_api_key="", openai_api_key="o") == "openai"
 
+    def test_auto_detects_gemini_when_only_gemini_key_set(self):
+        assert resolve_llm_provider(gemini_api_key="g") == "gemini"
+
     def test_anthropic_takes_priority_when_both_keys_set_and_no_override(self):
         assert resolve_llm_provider(anthropic_api_key="a", openai_api_key="o") == "anthropic"
 
-    def test_raises_when_neither_key_nor_provider_set(self):
+    def test_openai_takes_priority_over_gemini_when_no_override(self):
+        assert resolve_llm_provider(openai_api_key="o", gemini_api_key="g") == "openai"
+
+    def test_raises_when_no_key_or_provider_set(self):
         with pytest.raises(ValueError):
-            resolve_llm_provider(anthropic_api_key="", openai_api_key="")
+            resolve_llm_provider(anthropic_api_key="", openai_api_key="", gemini_api_key="")
 
     def test_raises_on_unknown_provider_override(self):
         with pytest.raises(ValueError):
-            resolve_llm_provider(anthropic_api_key="a", provider="gemini")
+            resolve_llm_provider(anthropic_api_key="a", provider="mistral")
 
 
 class TestDefaultLlmCallAnthropic:
@@ -146,3 +154,73 @@ class TestDefaultLlmCallOpenAI:
 
         assert result == "hello"
         fake_openai_module.OpenAI.assert_called_once_with(api_key="fake-key")
+
+
+class TestDefaultLlmCallGemini:
+    def test_builds_prompt_call_and_extracts_response_text(self, monkeypatch):
+        fake_response = SimpleNamespace(text='{"is_action_item": true}')
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.return_value = fake_response
+
+        fake_genai_module = SimpleNamespace(Client=MagicMock(return_value=fake_client))
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai_module)
+
+        llm_call = default_llm_call(gemini_api_key="fake-key")
+        result = llm_call("some prompt")
+
+        assert result == '{"is_action_item": true}'
+        fake_genai_module.Client.assert_called_once_with(api_key="fake-key")
+        fake_client.models.generate_content.assert_called_once_with(
+            model=DEFAULT_GEMINI_MODEL, contents="some prompt"
+        )
+
+    def test_returns_empty_string_when_text_is_none(self, monkeypatch):
+        fake_response = SimpleNamespace(text=None)
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.return_value = fake_response
+
+        fake_genai_module = SimpleNamespace(Client=MagicMock(return_value=fake_client))
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai_module)
+
+        llm_call = default_llm_call(gemini_api_key="fake-key")
+        result = llm_call("some prompt")
+
+        assert result == ""
+
+    def test_explicit_provider_override_picks_gemini_even_with_other_keys_set(self, monkeypatch):
+        fake_response = SimpleNamespace(text="hello")
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.return_value = fake_response
+
+        fake_genai_module = SimpleNamespace(Client=MagicMock(return_value=fake_client))
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai_module)
+
+        llm_call = default_llm_call(
+            anthropic_api_key="also-set",
+            openai_api_key="also-set",
+            gemini_api_key="fake-key",
+            provider="gemini",
+        )
+        result = llm_call("some prompt")
+
+        assert result == "hello"
+        fake_genai_module.Client.assert_called_once_with(api_key="fake-key")
+
+    def test_explicit_model_override_is_used_over_default(self, monkeypatch):
+        fake_response = SimpleNamespace(text="hello")
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.return_value = fake_response
+
+        fake_genai_module = SimpleNamespace(Client=MagicMock(return_value=fake_client))
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai_module)
+
+        llm_call = default_llm_call(gemini_api_key="fake-key", model="gemini-2.5-pro")
+        llm_call("some prompt")
+
+        fake_client.models.generate_content.assert_called_once_with(
+            model="gemini-2.5-pro", contents="some prompt"
+        )

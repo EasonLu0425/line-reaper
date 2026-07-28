@@ -41,9 +41,12 @@ class LineClient:
     def get_profile(self, user_id: str) -> dict[str, Any]:
         with ApiClient(Configuration(access_token=self._channel_access_token)) as api_client:
             profile = MessagingApi(api_client).get_profile(user_id)
-        return profile.model_dump()
+        # line-bot-sdk response models subclass pydantic.v1.BaseModel (not
+        # pydantic v2), so `.dict()` is the correct accessor -- `.model_dump()`
+        # doesn't exist on them and raises AttributeError at runtime.
+        return profile.dict()
 
     def get_group_summary(self, group_id: str) -> dict[str, Any]:
         with ApiClient(Configuration(access_token=self._channel_access_token)) as api_client:
             summary = MessagingApi(api_client).get_group_summary(group_id)
-        return summary.model_dump()
+        return summary.dict()

@@ -27,26 +27,46 @@ OPENAI_MODEL_CHOICES = [
     "gpt-4o-mini",
     "gpt-4o",
 ]
+GEMINI_MODEL_CHOICES = [
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+]
 
 # Order here is also the order written to .env.
 FIELD_ORDER = [
     "LINE_CHANNEL_ID",
     "LINE_CHANNEL_SECRET",
     "LINE_CHANNEL_ACCESS_TOKEN",
+    "ANALYSIS_MODE",
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
     "LLM_PROVIDER",
     "LLM_MODEL",
     "MANAGER_ROLE",
     "MANAGER_REGISTRATION_SECRET",
-    "DB_PATH",
+    "MANAGER_LINE_USER_ID",
+    "OPENSEARCH_URL",
+    "OPENSEARCH_USERNAME",
+    "OPENSEARCH_PASSWORD",
 ]
+
+# "llm"        -- app.services.llm_backend.build_llm_call calls out to a
+#                 hosted LLM API (OpenAI/Anthropic/Gemini, per LLM_PROVIDER)
+#                 to judge action items / generate summaries.
+# "claude_cli" -- same BatchClassifier/summarizer pipeline, but
+#                 build_llm_call swaps in a local `claude` CLI subprocess
+#                 instead -- no hosted API key needed, consumes Claude
+#                 subscription/CLI usage instead. LLM_MODEL (if set) is
+#                 passed through as `--model` to the CLI.
+ANALYSIS_MODE_CHOICES = ["llm", "claude_cli"]
 
 _SECRET_FIELDS = {
     "LINE_CHANNEL_SECRET",
     "LINE_CHANNEL_ACCESS_TOKEN",
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
     "MANAGER_REGISTRATION_SECRET",
 }
 
@@ -107,33 +127,74 @@ def run(env_path: Path = ENV_PATH) -> dict[str, str]:
     values["LINE_CHANNEL_ACCESS_TOKEN"] = _prompt_text(
         "LINE_CHANNEL_ACCESS_TOKEN", values["LINE_CHANNEL_ACCESS_TOKEN"], secret=True
     )
-    values["ANTHROPIC_API_KEY"] = _prompt_text(
-        "ANTHROPIC_API_KEY (留空 = 不用Claude)", values["ANTHROPIC_API_KEY"], secret=True
+
+    values["OPENSEARCH_URL"] = _prompt_text(
+        "\nOPENSEARCH_URL (例如 http://localhost:9200 -- n8n寫訊息、"
+        "run_*_opensearch job讀訊息用的OpenSearch cluster網址，"
+        "沒有這個排程job會直接連線失敗)",
+        values["OPENSEARCH_URL"],
     )
-    values["OPENAI_API_KEY"] = _prompt_text(
-        "OPENAI_API_KEY (留空 = 不用OpenAI)", values["OPENAI_API_KEY"], secret=True
+    values["OPENSEARCH_USERNAME"] = _prompt_text(
+        "OPENSEARCH_USERNAME (留空 = 不用Basic Auth)", values["OPENSEARCH_USERNAME"]
+    )
+    values["OPENSEARCH_PASSWORD"] = _prompt_text(
+        "OPENSEARCH_PASSWORD (留空 = 不用Basic Auth)",
+        values["OPENSEARCH_PASSWORD"],
+        secret=True,
     )
 
-    provider = _prompt_choice(
-        "\nLLM_PROVIDER",
-        ["", "anthropic", "openai"],
-        values["LLM_PROVIDER"],
+    values["ANALYSIS_MODE"] = _prompt_choice(
+        "\nANALYSIS_MODE (待辦事項判斷方式 -- llm: 呼叫OpenAI/Anthropic/Gemini API "
+        "判斷；claude_cli: 不用付費API，改由本機已登入的 `claude` CLI subprocess "
+        "判斷，排程/流程完全相同，只是換一顆大腦)",
+        ANALYSIS_MODE_CHOICES,
+        values["ANALYSIS_MODE"] or "llm",
     )
-    values["LLM_PROVIDER"] = provider
 
-    if provider == "anthropic":
-        values["LLM_MODEL"] = _prompt_choice(
-            "\nLLM_MODEL (Anthropic)", ANTHROPIC_MODEL_CHOICES, values["LLM_MODEL"]
+    if values["ANALYSIS_MODE"] == "claude_cli":
+        print(
+            "\nANALYSIS_MODE=claude_cli -- 略過LLM API金鑰/廠商設定"
+            "（沿用目前值，不會被清空）。"
         )
-    elif provider == "openai":
-        values["LLM_MODEL"] = _prompt_choice(
-            "\nLLM_MODEL (OpenAI)", OPENAI_MODEL_CHOICES, values["LLM_MODEL"]
+        values["LLM_MODEL"] = _prompt_text(
+            "\nLLM_MODEL (可選，覆寫本機 claude CLI 使用的 model；留空 = 用 CLI 自己的預設)",
+            values["LLM_MODEL"],
         )
     else:
-        print(
-            "\nLLM_PROVIDER 留空(自動偵測)時無法確定用哪一家的model清單，"
-            "LLM_MODEL 保留原值不變 -- 之後選定廠商後可重跑此精靈再設。"
+        values["ANTHROPIC_API_KEY"] = _prompt_text(
+            "ANTHROPIC_API_KEY (留空 = 不用Claude)", values["ANTHROPIC_API_KEY"], secret=True
         )
+        values["OPENAI_API_KEY"] = _prompt_text(
+            "OPENAI_API_KEY (留空 = 不用OpenAI)", values["OPENAI_API_KEY"], secret=True
+        )
+        values["GEMINI_API_KEY"] = _prompt_text(
+            "GEMINI_API_KEY (留空 = 不用Gemini)", values["GEMINI_API_KEY"], secret=True
+        )
+
+        provider = _prompt_choice(
+            "\nLLM_PROVIDER",
+            ["", "anthropic", "openai", "gemini"],
+            values["LLM_PROVIDER"],
+        )
+        values["LLM_PROVIDER"] = provider
+
+        if provider == "anthropic":
+            values["LLM_MODEL"] = _prompt_choice(
+                "\nLLM_MODEL (Anthropic)", ANTHROPIC_MODEL_CHOICES, values["LLM_MODEL"]
+            )
+        elif provider == "openai":
+            values["LLM_MODEL"] = _prompt_choice(
+                "\nLLM_MODEL (OpenAI)", OPENAI_MODEL_CHOICES, values["LLM_MODEL"]
+            )
+        elif provider == "gemini":
+            values["LLM_MODEL"] = _prompt_choice(
+                "\nLLM_MODEL (Gemini)", GEMINI_MODEL_CHOICES, values["LLM_MODEL"]
+            )
+        else:
+            print(
+                "\nLLM_PROVIDER 留空(自動偵測)時無法確定用哪一家的model清單，"
+                "LLM_MODEL 保留原值不變 -- 之後選定廠商後可重跑此精靈再設。"
+            )
 
     values["MANAGER_ROLE"] = _prompt_text(
         "\nMANAGER_ROLE (你的職位角色，例如「業務部經理」「IT維運主管」"
@@ -146,10 +207,13 @@ def run(env_path: Path = ENV_PATH) -> dict[str, str]:
         values["MANAGER_REGISTRATION_SECRET"],
         secret=True,
     )
-    values["DB_PATH"] = _prompt_text(
-        "DB_PATH (留空 = 預設 line_reaper.db)", values["DB_PATH"]
+    values["MANAGER_LINE_USER_ID"] = _prompt_text(
+        "\nMANAGER_LINE_USER_ID (留空 = 用本機 .line_reaper_state.json 快取"
+        "（第一次自動去OpenSearch比對 MANAGER_REGISTRATION_SECRET 找到後"
+        "會寫入快取，之後排程直接讀快取、不會每次都查）；填了就直接用、"
+        "優先權最高)",
+        values["MANAGER_LINE_USER_ID"],
     )
-
     return {**values, **extra}
 
 
@@ -183,7 +247,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
 
     write_env(values)
-    print(f"已寫入 {ENV_PATH}。記得重啟 server / cron job 讓新設定生效。")
+    print(f"已寫入 {ENV_PATH}。不用重啟任何東西——排程job每次都是全新啟動的process，下一次cron觸發就會讀到新設定。")
     return 0
 
 

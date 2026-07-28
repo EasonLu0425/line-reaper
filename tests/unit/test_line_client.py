@@ -56,32 +56,38 @@ class TestLineClient:
             assert request.reply_token == "reply-token"
             assert request.messages[0].text == "hi there"
 
-    def test_get_profile_returns_model_dump(self):
+    def test_get_profile_returns_dict(self):
+        """Regression test: linebot.v3.messaging response models subclass
+        pydantic.v1.BaseModel, which exposes `.dict()`, not `.model_dump()`
+        (that's pydantic v2). A mock with only `.dict` configured -- not
+        `.model_dump` -- catches the AttributeError this class used to raise
+        against the real SDK.
+        """
         client = LineClient("token")
 
         with patch("app.line.client.MessagingApi") as mock_api_cls:
             mock_api = MagicMock()
-            mock_profile = MagicMock()
-            mock_profile.model_dump.return_value = {"userId": "U1", "displayName": "Alice"}
+            mock_profile = MagicMock(spec=["dict"])
+            mock_profile.dict.return_value = {"user_id": "U1", "display_name": "Alice"}
             mock_api.get_profile.return_value = mock_profile
             mock_api_cls.return_value = mock_api
 
             result = client.get_profile("U1")
 
             mock_api.get_profile.assert_called_once_with("U1")
-            assert result == {"userId": "U1", "displayName": "Alice"}
+            assert result == {"user_id": "U1", "display_name": "Alice"}
 
-    def test_get_group_summary_returns_model_dump(self):
+    def test_get_group_summary_returns_dict(self):
         client = LineClient("token")
 
         with patch("app.line.client.MessagingApi") as mock_api_cls:
             mock_api = MagicMock()
-            mock_summary = MagicMock()
-            mock_summary.model_dump.return_value = {"groupId": "G1", "groupName": "Team A"}
+            mock_summary = MagicMock(spec=["dict"])
+            mock_summary.dict.return_value = {"group_id": "G1", "group_name": "Team A"}
             mock_api.get_group_summary.return_value = mock_summary
             mock_api_cls.return_value = mock_api
 
             result = client.get_group_summary("G1")
 
             mock_api.get_group_summary.assert_called_once_with("G1")
-            assert result == {"groupId": "G1", "groupName": "Team A"}
+            assert result == {"group_id": "G1", "group_name": "Team A"}
