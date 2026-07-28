@@ -146,6 +146,107 @@ class TestFindByRoomInWindow:
         ]
 
 
+class TestFindUnextractedFiles:
+    def test_query_filters_file_types_and_excludes_extracted_and_sorts_ts_asc(self):
+        client = StubOpenSearchClient(search_response={"hits": {"hits": []}})
+
+        opensearch_messages.find_unextracted_files(client)
+
+        assert len(client.search_calls) == 1
+        index, query = client.search_calls[0]
+        assert index == DEFAULT_INDEX
+        assert query["query"]["bool"]["filter"] == [
+            {"terms": {"message_type": ["file", "image", "video", "audio"]}}
+        ]
+        assert query["query"]["bool"]["must_not"] == [{"exists": {"field": "extracted_doc_type"}}]
+        assert query["sort"] == [{"ts": "asc"}]
+
+    def test_returns_dicts_with_id_and_index_plus_source_fields(self):
+        hit = _make_hit(
+            "line-reaper-messages-2026-q3",
+            "M1",
+            room_id="G1",
+            message_type="file",
+            file_name="quote.pdf",
+            ts=1000,
+        )
+        client = StubOpenSearchClient(search_response={"hits": {"hits": [hit]}})
+
+        result = opensearch_messages.find_unextracted_files(client)
+
+        assert result == [
+            {
+                "room_id": "G1",
+                "message_type": "file",
+                "file_name": "quote.pdf",
+                "ts": 1000,
+                "_id": "M1",
+                "_index": "line-reaper-messages-2026-q3",
+            }
+        ]
+
+    def test_size_and_index_passed_through(self):
+        client = StubOpenSearchClient(search_response={"hits": {"hits": []}})
+
+        opensearch_messages.find_unextracted_files(client, index="custom-index", size=50)
+
+        index, query = client.search_calls[0]
+        assert index == "custom-index"
+        assert query["size"] == 50
+
+
+class TestFindTextContext:
+    def test_query_filters_room_text_type_and_ts_window_and_sorts_asc(self):
+        client = StubOpenSearchClient(search_response={"hits": {"hits": []}})
+
+        opensearch_messages.find_text_context(client, "G1", around_ts=5000, window_ms=1000)
+
+        assert len(client.search_calls) == 1
+        index, query = client.search_calls[0]
+        assert index == DEFAULT_INDEX
+        assert query["query"]["bool"]["filter"] == [
+            {"term": {"room_id": "G1"}},
+            {"term": {"message_type": "text"}},
+            {"range": {"ts": {"gte": 4000, "lte": 6000}}},
+        ]
+        assert query["sort"] == [{"ts": "asc"}]
+
+    def test_returns_dicts_with_id_and_index_plus_source_fields(self):
+        hit = _make_hit(
+            "line-reaper-messages-2026-q3",
+            "M1",
+            room_id="G1",
+            message_type="text",
+            text="附上A公司的報價單",
+            ts=4500,
+        )
+        client = StubOpenSearchClient(search_response={"hits": {"hits": [hit]}})
+
+        result = opensearch_messages.find_text_context(client, "G1", around_ts=5000, window_ms=1000)
+
+        assert result == [
+            {
+                "room_id": "G1",
+                "message_type": "text",
+                "text": "附上A公司的報價單",
+                "ts": 4500,
+                "_id": "M1",
+                "_index": "line-reaper-messages-2026-q3",
+            }
+        ]
+
+    def test_size_and_index_passed_through(self):
+        client = StubOpenSearchClient(search_response={"hits": {"hits": []}})
+
+        opensearch_messages.find_text_context(
+            client, "G1", around_ts=5000, window_ms=1000, index="custom-index", size=5
+        )
+
+        index, query = client.search_calls[0]
+        assert index == "custom-index"
+        assert query["size"] == 5
+
+
 class TestMarkClassified:
     def test_calls_update_doc_once_per_doc_using_each_docs_own_index(self):
         client = StubOpenSearchClient(search_response={"hits": {"hits": []}})

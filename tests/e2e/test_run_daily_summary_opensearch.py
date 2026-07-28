@@ -30,6 +30,9 @@ class TestRunDailySummaryOpensearchCLI:
             "jobs.run_daily_summary_opensearch.opensearch_rooms.list_active_room_ids",
             return_value=["G1", "G2"],
         ) as mock_list_rooms, patch(
+            "jobs.run_daily_summary_opensearch.opensearch_rooms.get_room_name",
+            return_value="Team A",
+        ), patch(
             "jobs.run_daily_summary_opensearch.opensearch_summarizer.summarize_room",
             return_value="a dry-run preview summary",
         ) as mock_summarize_room, patch(
@@ -64,6 +67,9 @@ class TestRunDailySummaryOpensearchCLI:
         ), patch(
             "jobs.run_daily_summary_opensearch.opensearch_rooms.list_active_room_ids"
         ) as mock_list_rooms, patch(
+            "jobs.run_daily_summary_opensearch.opensearch_rooms.get_room_name",
+            return_value="Team A",
+        ), patch(
             "jobs.run_daily_summary_opensearch.opensearch_summarizer.summarize_room",
             return_value="recap",
         ), patch(
@@ -91,6 +97,9 @@ class TestRunDailySummaryOpensearchCLI:
         ) as mock_resolve_manager, patch(
             "jobs.run_daily_summary_opensearch.opensearch_rooms.list_active_room_ids",
             return_value=["G1"],
+        ), patch(
+            "jobs.run_daily_summary_opensearch.opensearch_rooms.get_room_name",
+            return_value="Team A",
         ), patch(
             "jobs.run_daily_summary_opensearch.opensearch_summarizer.summarize_room",
             return_value="a real summary",
@@ -132,6 +141,9 @@ class TestRunDailySummaryOpensearchCLI:
             "jobs.run_daily_summary_opensearch.opensearch_rooms.list_active_room_ids",
             return_value=["G1"],
         ), patch(
+            "jobs.run_daily_summary_opensearch.opensearch_rooms.get_room_name",
+            return_value="Team A",
+        ), patch(
             "jobs.run_daily_summary_opensearch.opensearch_summarizer.summarize_room",
             return_value="a real summary",
         ), patch(
@@ -164,6 +176,9 @@ class TestRunDailySummaryOpensearchCLI:
         ), patch(
             "jobs.run_daily_summary_opensearch.opensearch_rooms.list_active_room_ids",
             return_value=["G1"],
+        ), patch(
+            "jobs.run_daily_summary_opensearch.opensearch_rooms.get_room_name",
+            return_value="Team A",
         ), patch(
             "jobs.run_daily_summary_opensearch.opensearch_summarizer.summarize_room",
             return_value="a real summary",

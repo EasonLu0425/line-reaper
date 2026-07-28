@@ -110,3 +110,35 @@ class TestRunAlertScanOpensearchCLI:
         assert exit_code == 0
         notifier_arg = mock_scan_and_alert.call_args[0][2]
         assert isinstance(notifier_arg, NoManagerNotifier)
+
+
+class TestNullLlmCall:
+    """_null_llm_call must extract expected message_ids from whichever
+    prompt format scan_and_alert actually built -- the bracket-tag format
+    used in ANALYSIS_MODE=llm, or the JSON-embedded format used in
+    ANALYSIS_MODE=claude_cli (see app.services.opensearch_alerting's two
+    prompt builders) -- so --dry-run works correctly under either mode."""
+
+    def test_extracts_ids_from_bracket_tag_format(self):
+        prompt = "some instructions\n\n[message_id=1] hello\n[message_id=2] world"
+
+        result = json.loads(run_alert_scan_opensearch._null_llm_call(prompt))
+
+        assert {entry["message_id"] for entry in result} == {1, 2}
+        assert all(entry["is_action_item"] is False for entry in result)
+
+    def test_extracts_ids_from_json_embedded_format(self):
+        prompt = (
+            "some skill criteria text\n\n## Input\n\n"
+            '{"manager_role": "", "messages": [{"message_id": 1, "text": "hello"}, '
+            '{"message_id": 2, "text": "world"}]}'
+        )
+
+        result = json.loads(run_alert_scan_opensearch._null_llm_call(prompt))
+
+        assert {entry["message_id"] for entry in result} == {1, 2}
+
+    def test_no_ids_found_returns_empty_list(self):
+        result = json.loads(run_alert_scan_opensearch._null_llm_call("no ids here"))
+
+        assert result == []

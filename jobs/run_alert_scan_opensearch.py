@@ -31,6 +31,7 @@ from app.services.notifier import NoManagerNotifier, Notifier, NullNotifier
 logger = logging.getLogger(__name__)
 
 _BATCH_PROMPT_MESSAGE_ID_RE = re.compile(r"\[message_id=(\d+)\]")
+_JSON_MESSAGE_ID_RE = re.compile(r'"message_id":\s*(\d+)')
 
 
 def _null_llm_call(prompt: str) -> str:
@@ -39,15 +40,18 @@ def _null_llm_call(prompt: str) -> str:
     to smoke-test the CLI), mirroring jobs.run_alert_scan's dry-run
     behavior.
 
-    Parses the `message_id`s tagged into the prompt by
-    `app.services.opensearch_alerting._build_batch_prompt` and echoes back
-    an all-"not an action item" verdict for exactly those ids, so
-    `BatchClassifier.classify_batch`'s message_id-coverage check still
-    passes during a dry run. The `[message_id=\\d+]` tag format is
-    unchanged from the SQLite version, so this is a small intentional
-    duplication rather than a cross-import between the two job files.
+    `scan_and_alert` picks the prompt format based on `analysis_mode` (see
+    app.services.opensearch_alerting.scan_and_alert) -- "llm" mode tags ids
+    as `[message_id=123]` (app.services.opensearch_alerting._build_batch_prompt),
+    "claude_cli" mode embeds them as `"message_id": 123` inside a JSON
+    payload (app.services.opensearch_alerting._build_claude_cli_invocation).
+    Dry-run must extract the expected ids from whichever format was
+    actually built, regardless of ANALYSIS_MODE, or a claude_cli-mode dry
+    run would silently find zero ids and every room would get skipped.
     """
     message_ids = [int(m) for m in _BATCH_PROMPT_MESSAGE_ID_RE.findall(prompt)]
+    if not message_ids:
+        message_ids = [int(m) for m in _JSON_MESSAGE_ID_RE.findall(prompt)]
     return json.dumps(
         [
             {"message_id": message_id, "is_action_item": False, "description": None, "confidence": 0.0}
@@ -116,6 +120,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_messages_per_room=args.max_batch_size,
             manager_role=settings.manager_role,
             fetch_size=args.fetch_size,
+            analysis_mode=settings.analysis_mode,
         )
 
         if args.dry_run:

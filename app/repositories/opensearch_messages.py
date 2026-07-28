@@ -84,6 +84,71 @@ def find_by_room_in_window(
     return [{**hit["_source"], "_id": hit["_id"], "_index": hit["_index"]} for hit in hits]
 
 
+def find_unextracted_files(
+    client: OpenSearchClient,
+    index: str = DEFAULT_INDEX,
+    size: int = 200,
+) -> list[dict]:
+    """Return file-ish message docs (`message_type` in {file, image, video,
+    audio}) not yet processed by app.services.document_extraction
+    (`extracted_doc_type` absent), ordered by ts ascending (oldest first),
+    same convention as `find_unclassified`.
+
+    Each returned dict carries `_id`/`_index` from the search hit, needed by
+    the write-back in app.services.document_extraction (see mark_classified's
+    docstring above for why writes must target a doc's own `_index`, never
+    the alias).
+    """
+    query: dict = {
+        "query": {
+            "bool": {
+                "filter": [{"terms": {"message_type": ["file", "image", "video", "audio"]}}],
+                "must_not": [{"exists": {"field": "extracted_doc_type"}}],
+            }
+        },
+        "sort": [{"ts": "asc"}],
+        "size": size,
+    }
+
+    response = client.search(index, query)
+    hits = response["hits"]["hits"]
+    return [{**hit["_source"], "_id": hit["_id"], "_index": hit["_index"]} for hit in hits]
+
+
+def find_text_context(
+    client: OpenSearchClient,
+    room_id: str,
+    around_ts: int,
+    window_ms: int,
+    index: str = DEFAULT_INDEX,
+    size: int = 20,
+) -> list[dict]:
+    """Return `room_id`'s text messages (`message_type: "text"`) with
+    `ts` within `[around_ts - window_ms, around_ts + window_ms]`, ordered by
+    ts ascending -- used by app.services.document_extraction to gather
+    nearby chat context for a file-ish message (e.g. "附上A公司的報價單" sent
+    just before a file), since the file message itself is often
+    uninformative on its own (e.g. `IMG_20260101.jpg`).
+    """
+    query: dict = {
+        "query": {
+            "bool": {
+                "filter": [
+                    {"term": {"room_id": room_id}},
+                    {"term": {"message_type": "text"}},
+                    {"range": {"ts": {"gte": around_ts - window_ms, "lte": around_ts + window_ms}}},
+                ]
+            }
+        },
+        "sort": [{"ts": "asc"}],
+        "size": size,
+    }
+
+    response = client.search(index, query)
+    hits = response["hits"]["hits"]
+    return [{**hit["_source"], "_id": hit["_id"], "_index": hit["_index"]} for hit in hits]
+
+
 def mark_classified(client: OpenSearchClient, docs: list[dict], classified_at: int) -> None:
     """Mark `docs` (as returned by `find_unclassified`) classified as of
     `classified_at` (epoch ms) so a later `find_unclassified` call no

@@ -23,8 +23,10 @@ OpenSearch's string doc ids into that int-keyed contract.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from app.repositories import opensearch_messages
@@ -46,7 +48,7 @@ DEFAULT_MAX_MESSAGES_PER_ROOM_PER_SCAN = 200
 # starved out of a scan entirely until the busy room's backlog drains. A
 # deployment monitoring many high-volume rooms simultaneously would need a
 # smarter (per-room-paginated) fetch strategy; this is not implemented here.
-DEFAULT_FETCH_SIZE = 2000
+DEFAULT_FETCH_SIZE = 3000
 
 
 def scan_and_alert(
@@ -57,6 +59,7 @@ def scan_and_alert(
     max_messages_per_room: int = DEFAULT_MAX_MESSAGES_PER_ROOM_PER_SCAN,
     manager_role: str = "",
     fetch_size: int = DEFAULT_FETCH_SIZE,
+    analysis_mode: str = "llm",
 ) -> list[str]:
     """Group every not-yet-classified OpenSearch message doc
     (`classified_at` absent, see
@@ -81,6 +84,18 @@ def scan_and_alert(
     `dry_run`: read-only preview. No `mark_classified` call happens and
     `notifier.notify_batch` is never invoked; message ids with a positive
     classification are still returned as a preview of what would be pushed.
+
+    `analysis_mode`: `"llm"` (default) builds a self-contained prompt with
+    the judgment instructions embedded inline as Python string literals
+    (see `_build_batch_prompt`). `"claude_cli"` instead builds a prompt by
+    reading `.claude/skills/create-action-items/SKILL.md`'s judgment
+    criteria and embedding that text directly (see
+    `_build_claude_cli_invocation` / `_load_skill_criteria`) -- both modes
+    end up sending a single self-contained text-in/text-out request either
+    way (deliberately NOT a live `/create-action-items` slash-command
+    invocation -- see `_build_claude_cli_invocation`'s docstring for why),
+    just with the wording for the claude_cli case sourced from one shared
+    file instead of duplicated per call.
     """
     unclassified = [
         msg for msg in opensearch_messages.find_unclassified(client, size=fetch_size) if msg.get("text")
@@ -95,11 +110,15 @@ def scan_and_alert(
     to_mark_done: list[dict] = []
     pending_action_items: list[dict] = []
 
+    build_prompt = (
+        _build_claude_cli_invocation if analysis_mode == "claude_cli" else _build_batch_prompt
+    )
+
     for room_id, room_msgs in msgs_by_room.items():
         by_int_id = {int(msg["line_message_id"]): msg for msg in room_msgs}
         try:
             results = classifier.classify_batch(
-                _build_batch_prompt(by_int_id, manager_role), expected_message_ids=set(by_int_id.keys())
+                build_prompt(by_int_id, manager_role), expected_message_ids=set(by_int_id.keys())
             )
         except Exception:
             # A malformed/unparseable batch response must not abort the
@@ -191,3 +210,49 @@ def _build_batch_prompt(by_int_id: dict[int, dict], manager_role: str = "") -> s
         "Simplified Chinese, matching the language of the original "
         "message.\n\n" + lines
     )
+
+
+CREATE_ACTION_ITEMS_SKILL_PATH = (
+    Path(__file__).resolve().parents[2] / ".claude" / "skills" / "create-action-items" / "SKILL.md"
+)
+
+
+def _load_skill_criteria(skill_path: Path = CREATE_ACTION_ITEMS_SKILL_PATH) -> str:
+    """Read `.claude/skills/create-action-items/SKILL.md` and strip its YAML
+    frontmatter, returning just the markdown instructions body.
+
+    Read fresh on every call rather than cached -- this file is tiny, and a
+    long-running process would otherwise never pick up an edited skill file
+    without a restart. Not a concern at this bot's scale (a handful of
+    calls per scheduled scan, not a hot path).
+    """
+    text = skill_path.read_text(encoding="utf-8")
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            text = text[end + len("\n---") :]
+    return text.strip()
+
+
+def _build_claude_cli_invocation(by_int_id: dict[int, dict], manager_role: str = "") -> str:
+    """Build a fully self-contained prompt for the local `claude` CLI by
+    embedding `.claude/skills/create-action-items/SKILL.md`'s judgment
+    criteria directly, followed by this call's actual data.
+
+    Deliberately NOT a runtime `/create-action-items <data>` slash-command
+    invocation: that would require the headless `claude -p` process to
+    resolve/read the skill itself mid-call, which risks a tool-permission
+    prompt with no TTY to answer it -- exactly the kind of thing that would
+    silently hang a cron job until `app.services.claude_cli`'s subprocess
+    timeout kills it. Reading the skill file's content into the prompt
+    ourselves keeps the actual `claude -p` call a single self-contained
+    text-in/text-out request (same shape as `_build_batch_prompt`, and
+    already proven safe for unattended execution), while still keeping the
+    judgment wording sourced from one shared file instead of duplicated
+    between this module and `_build_batch_prompt`.
+    """
+    payload = {
+        "manager_role": manager_role,
+        "messages": [{"message_id": int_id, "text": msg["text"]} for int_id, msg in by_int_id.items()],
+    }
+    return _load_skill_criteria() + "\n\n## Input\n\n" + json.dumps(payload, ensure_ascii=False)

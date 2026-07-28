@@ -71,3 +71,39 @@ class TestListActiveRoomIds:
         result = opensearch_rooms.list_active_room_ids(client)
 
         assert result == []
+
+
+def _hits_response(hits: list[dict]) -> dict:
+    return {"hits": {"hits": hits}}
+
+
+class TestGetRoomName:
+    def test_query_shape(self):
+        client = StubOpenSearchClient(search_response=_hits_response([]))
+
+        opensearch_rooms.get_room_name(client, "G1")
+
+        index, query = client.search_calls[0]
+        assert index == "line-reaper-messages"
+        assert query["size"] == 1
+        assert query["sort"] == [{"ts": "desc"}]
+        filters = query["query"]["bool"]["filter"]
+        assert {"term": {"room_id": "G1"}} in filters
+        assert {"exists": {"field": "room_name"}} in filters
+        assert query["query"]["bool"]["must_not"] == [{"term": {"room_name": ""}}]
+
+    def test_returns_room_name_from_hit(self):
+        client = StubOpenSearchClient(
+            search_response=_hits_response([{"_source": {"room_name": "Team A"}}])
+        )
+
+        result = opensearch_rooms.get_room_name(client, "G1")
+
+        assert result == "Team A"
+
+    def test_no_hits_returns_empty_string(self):
+        client = StubOpenSearchClient(search_response=_hits_response([]))
+
+        result = opensearch_rooms.get_room_name(client, "G1")
+
+        assert result == ""

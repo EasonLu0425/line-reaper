@@ -44,3 +44,35 @@ def list_active_room_ids(
     response = client.search(index, query)
     buckets = response["aggregations"]["active_rooms"]["buckets"]
     return [bucket["key"] for bucket in buckets]
+
+
+def get_room_name(client: OpenSearchClient, room_id: str, index: str = DEFAULT_INDEX) -> str:
+    """Return `room_id`'s display name, or `""` if unknown.
+
+    There is no separate "rooms" table to look this up in -- every message
+    doc already carries the `room_name` its own n8n ingestion resolved at
+    write time (see the `取得群組摘要` step in the ingestion workflow), so
+    this just finds the most recent message with a non-empty `room_name`
+    for that room instead. Returns `""` (not None) when no message in
+    `room_id` has ever had a non-empty `room_name` -- e.g. a 1:1 DM's
+    synthetic room, or a LINE "room" (multi-person chat, not "group"),
+    which has no name concept on LINE's platform at all regardless of n8n.
+    """
+    query = {
+        "size": 1,
+        "sort": [{"ts": "desc"}],
+        "query": {
+            "bool": {
+                "filter": [
+                    {"term": {"room_id": room_id}},
+                    {"exists": {"field": "room_name"}},
+                ],
+                "must_not": [{"term": {"room_name": ""}}],
+            }
+        },
+    }
+    response = client.search(index, query)
+    hits = response["hits"]["hits"]
+    if not hits:
+        return ""
+    return hits[0]["_source"].get("room_name") or ""

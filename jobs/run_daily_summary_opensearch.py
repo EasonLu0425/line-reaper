@@ -80,21 +80,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         llm_call = _null_llm_call if args.dry_run else llm_backend.build_llm_call(settings)
 
         # No separate "rooms" table exists in OpenSearch (see
-        # app.repositories.opensearch_rooms), so there is no cheap room-name
-        # lookup available here the way the SQLite version had one via the
-        # `rooms` table -- room_name is left as empty string. Deriving it
-        # from the most recent message in-window would add an extra query
-        # round-trip per room just for a label; not worth it for now (known
-        # minor limitation, YAGNI).
-        room_summaries = [
-            {
-                "room_id": room_id,
-                "summary": opensearch_summarizer.summarize_room(
-                    client, room_id, start, end, llm_call, persist=not args.dry_run
-                ),
-            }
-            for room_id in room_ids
-        ]
+        # app.repositories.opensearch_rooms) -- get_room_name resolves the
+        # display name from the most recent message carrying one instead.
+        # One extra lightweight query per room per run; fine at this bot's
+        # scale (a handful of monitored rooms, once a day).
+        room_summaries = []
+        for room_id in room_ids:
+            room_name = opensearch_rooms.get_room_name(client, room_id)
+            room_summaries.append(
+                {
+                    "room_id": room_id,
+                    "room_name": room_name,
+                    "summary": opensearch_summarizer.summarize_room(
+                        client,
+                        room_id,
+                        start,
+                        end,
+                        llm_call,
+                        persist=not args.dry_run,
+                        room_name=room_name,
+                    ),
+                }
+            )
 
         pushed = False
         push_error: Optional[str] = None

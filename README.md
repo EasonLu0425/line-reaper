@@ -106,18 +106,25 @@ uv run pytest -q
 ```cron
 0 * * * *     cd /path/to/line-reaper && uv run python -m jobs.run_alert_scan_opensearch >> /var/log/line-reaper-alert-os.log 2>&1
 0 20 * * *    cd /path/to/line-reaper && uv run python -m jobs.run_daily_summary_opensearch --date $(date +\%Y-\%m-\%d) >> /var/log/line-reaper-summary-os.log 2>&1
+0 */4 * * *   cd /path/to/line-reaper && uv run python -m jobs.run_document_extraction_opensearch >> /var/log/line-reaper-doc-extraction-os.log 2>&1
 ```
 
-`run_alert_scan_opensearch` 抓的是OpenSearch裡「還沒被分類過」的訊息（`classified_at` 欄位為空），不是固定時間窗，所以排多勤都不會漏訊息也不會重複分類同一則。每個房間每次 scan 預設最多處理 200 則未分類訊息（`--max-batch-size` 可調）；`--fetch-size`（預設2000）是**跨所有房間**單次scan從OpenSearch抓取的總筆數上限——注意這是全域上限、不是每房間各自的上限，如果某一段時間單一房間訊息量特別大，理論上有可能把其他房間的份額擠掉，這點目前先不處理（這個bot個人/小規模使用場景下影響有限）。支援 `--dry-run`：只讀OpenSearch、不呼叫LLM、不查主管身分、不推播、也不會標記訊息為已分類：
+`run_alert_scan_opensearch` 抓的是OpenSearch裡「還沒被分類過」的訊息（`classified_at` 欄位為空），不是固定時間窗，所以排多勤都不會漏訊息也不會重複分類同一則。每個房間每次 scan 預設最多處理 200 則未分類訊息（`--max-batch-size` 可調）；`--fetch-size`（預設3000）是**跨所有房間**單次scan從OpenSearch抓取的總筆數上限——注意這是全域上限、不是每房間各自的上限，如果某一段時間單一房間訊息量特別大，理論上有可能把其他房間的份額擠掉，這點目前先不處理（這個bot個人/小規模使用場景下影響有限）。支援 `--dry-run`：只讀OpenSearch、不呼叫LLM、不查主管身分、不推播、也不會標記訊息為已分類：
 
 ```bash
 uv run python -m jobs.run_alert_scan_opensearch --dry-run
 ```
 
-`run_daily_summary_opensearch` 彙整OpenSearch裡當天（或 `--rooms` 指定房間）的訊息、產生摘要寫進 `line-reaper-summaries` index alias（doc id 為 `{room_id}:{period_start}:{period_end}`，同房間同區間重跑會冪等覆寫，不會產生重複文件），再推播摘要digest給主管。房間清單預設用 `line-reaper-messages` 上的 `room_id` terms aggregation 抓「有訊息的房間」（OpenSearch沒有獨立的rooms表），沒有現成的房間顯示名稱可查，摘要裡的 `room_name` 目前留空（已知的小限制，之後如果需要可以再補）。同樣支援 `--dry-run`：只讀OpenSearch、不呼叫LLM、不查主管身分、不推播、也不會寫入摘要：
+`run_daily_summary_opensearch` 彙整OpenSearch裡當天（或 `--rooms` 指定房間）的訊息、產生摘要寫進 `line-reaper-summaries` index alias（doc id 為 `{room_id}:{period_start}:{period_end}`，同房間同區間重跑會冪等覆寫，不會產生重複文件），再推播摘要digest給主管。房間清單預設用 `line-reaper-messages` 上的 `room_id` terms aggregation 抓「有訊息的房間」（OpenSearch沒有獨立的rooms表）；房間顯示名稱透過 `opensearch_rooms.get_room_name` 找該房間最近一則有 `room_name` 的訊息取得（每則訊息本來就帶這個欄位，n8n ingestion時已經寫入，不需要另外查詢別的index），推播文字跟 `line-reaper-summaries` 裡都會帶上正確的房間名稱；只有LINE「room」類型（多人聊天室，非group）本身在LINE平台上就沒有名稱概念，這種房間會維持顯示 `room_id`，不是bug。同樣支援 `--dry-run`：只讀OpenSearch、不呼叫LLM、不查主管身分、不推播、也不會寫入摘要：
 
 ```bash
 uv run python -m jobs.run_daily_summary_opensearch --date $(date +%Y-%m-%d) --dry-run
+```
+
+`run_document_extraction_opensearch` 幫還沒處理過的檔案類訊息（`message_type` 為 `file`/`image`/`video`/`audio`，且 `extracted_doc_type` 欄位為空）用LLM猜出可能的客戶名稱和文件類型（例如「報價單」「合約」「訂單」），寫進訊息本身既有的 `extracted_customer`/`extracted_doc_type` 欄位——猜測時會抓同房間、該訊息前後24小時內的文字訊息當作上下文（因為檔案訊息本身常常沒什麼資訊量，例如 `IMG_20260101.jpg`，反而是旁邊有人說「附上A公司的報價單」才是真正線索），這樣以後用 `/line-search` 找檔案時能查到更有意義的結果。排程頻率設每4小時一次即可，這個功能不是時間敏感的（新檔案晚幾小時被標記也沒差），4小時大致能兼顧「積壓不要拖太久」跟「不要為了即時性浪費LLM呼叫」。同樣支援 `--dry-run`：只讀OpenSearch、不呼叫真的LLM（用空的字串替代品）、也不會寫入 `extracted_customer`/`extracted_doc_type`：
+
+```bash
+uv run python -m jobs.run_document_extraction_opensearch --dry-run
 ```
 
 ## 專案結構
@@ -129,11 +136,12 @@ app/
     client.py           LINE Messaging API封裝（push/reply）
   models/
     classifier.py       ClassifierResult（LLM分類輸出schema）
+    document_extraction.py  ExtractionResult（檔案metadata提取LLM輸出schema）
   opensearch/
     client.py           OpenSearch REST API薄封裝 (search/update_doc/index_doc)
   repositories/
     opensearch_messages.py    OpenSearch訊息讀取/標記已分類
-    opensearch_rooms.py       OpenSearch房間清單聚合
+    opensearch_rooms.py       OpenSearch房間清單聚合 + 房間顯示名稱查詢
     opensearch_summaries.py   OpenSearch摘要寫入
   services/
     opensearch_alerting.py  LLM batch分類 → 依classified_at狀態機 → 推播
@@ -144,9 +152,11 @@ app/
     opensearch_summarizer.py  每日房間摘要生成，寫入 line-reaper-summaries
     notifier.py           組推播文字 + Notifier/NullNotifier/NoManagerNotifier
     document_search.py     關鍵字提及 → 同房間附近時間點的檔案關聯查詢
+    document_extraction.py  檔案類訊息 → 抓同房間附近文字上下文 → LLM猜客戶名稱/文件類型並寫回
 jobs/
   configure.py                    CLI: 互動式 .env 設定精靈
   run_alert_scan_opensearch.py    CLI: 定期掃描OpenSearch並推播待辦提醒
   run_daily_summary_opensearch.py CLI: 定期從OpenSearch產生並推播每日摘要
+  run_document_extraction_opensearch.py CLI: 定期為檔案類訊息打上LLM猜測的客戶名稱/文件類型標籤
 tests/                  unit / integration / e2e
 ```

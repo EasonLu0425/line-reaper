@@ -183,3 +183,72 @@ class TestScanAndAlert:
             "expected_message_ids"
         ) or classifier.classify_batch.call_args[0][1]
         assert expected_ids == {1, 2}
+
+    def test_claude_cli_mode_builds_prompt_from_skill_file_not_slash_command(self):
+        """analysis_mode='claude_cli' must send a fully self-contained
+        prompt (skill criteria text + JSON data), never a live
+        `/create-action-items ...` slash-command invocation -- the latter
+        would require the headless `claude -p` process to resolve the
+        skill mid-call, risking a tool-permission prompt with no TTY to
+        answer it (would silently hang the cron job)."""
+        classifier = MagicMock()
+        classifier.classify_batch.return_value = {
+            1: ClassifierResult(is_action_item=False, description=None, confidence=0.1)
+        }
+        notifier = MagicMock()
+
+        with patch(
+            "app.services.opensearch_alerting.opensearch_messages.find_unclassified",
+            return_value=[_msg("1", "G1", "今天天氣真好")],
+        ), patch("app.services.opensearch_alerting.opensearch_messages.mark_classified"):
+            opensearch_alerting.scan_and_alert(
+                MagicMock(), classifier, notifier, analysis_mode="claude_cli"
+            )
+
+        prompt = classifier.classify_batch.call_args[0][0]
+        assert not prompt.startswith("/create-action-items")
+        assert '"message_id": 1' in prompt
+        assert "今天天氣真好" in prompt
+        # The skill file's own judgment-criteria wording must actually be
+        # embedded, not just the JSON payload.
+        assert "action item" in prompt.lower()
+
+    def test_llm_mode_still_uses_inline_prompt_not_skill_file(self):
+        classifier = MagicMock()
+        classifier.classify_batch.return_value = {
+            1: ClassifierResult(is_action_item=False, description=None, confidence=0.1)
+        }
+        notifier = MagicMock()
+
+        with patch(
+            "app.services.opensearch_alerting.opensearch_messages.find_unclassified",
+            return_value=[_msg("1", "G1", "今天天氣真好")],
+        ), patch("app.services.opensearch_alerting.opensearch_messages.mark_classified"):
+            opensearch_alerting.scan_and_alert(MagicMock(), classifier, notifier, analysis_mode="llm")
+
+        prompt = classifier.classify_batch.call_args[0][0]
+        assert "[message_id=1]" in prompt
+
+
+class TestBuildClaudeCliInvocation:
+    def test_embeds_skill_criteria_and_json_payload(self):
+        prompt = opensearch_alerting._build_claude_cli_invocation(
+            {1: {"text": "hello"}, 2: {"text": "world"}}, manager_role="業務部經理"
+        )
+
+        assert "業務部經理" in prompt
+        assert '"message_id": 1' in prompt
+        assert '"message_id": 2' in prompt
+        assert "hello" in prompt
+        assert "world" in prompt
+        assert not prompt.startswith("/create-action-items")
+
+    def test_raises_if_skill_file_missing(self, tmp_path):
+        missing = tmp_path / "nope" / "SKILL.md"
+
+        try:
+            opensearch_alerting._load_skill_criteria(skill_path=missing)
+            raised = False
+        except FileNotFoundError:
+            raised = True
+        assert raised

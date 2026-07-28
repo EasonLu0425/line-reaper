@@ -85,13 +85,19 @@ def notify_manager_action_items(
 
 
 def format_daily_summary_message(date: str, room_summaries: list[dict[str, Any]]) -> str:
-    """Compose the push message body for a daily-summary digest."""
+    """Compose the push message body for a daily-summary digest.
+
+    Prefers `entry['room_name']` when present/non-empty (see
+    `app.repositories.opensearch_rooms.get_room_name`), falling back to the
+    raw `room_id` -- same fallback pattern as `format_action_items_message`.
+    """
     if not room_summaries:
         return f"[每日摘要 {date}]\n今天沒有房間需要摘要。"
 
     parts = [f"[每日摘要 {date}]"]
     for entry in room_summaries:
-        parts.append(f"\n聊天室: {entry['room_id']}\n{entry['summary']}")
+        room_label = entry.get("room_name") or entry["room_id"]
+        parts.append(f"\n聊天室: {room_label}\n{entry['summary']}")
     return "\n".join(parts)
 
 
